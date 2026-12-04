@@ -20,7 +20,9 @@ first completion request, the client loads `/models` from each configured
 backend. It loads official models first and local models second, so a duplicate
 model ID routes to the local endpoint.
 
-An optional Anthropic Messages backend (`WithAnthropicURL`) is discovered
+Every provider's wire protocol is probed when models are discovered: Anthropic
+Messages, then OpenAI Responses, then Chat Completions (see the README's
+"Protocol detection"). An optional Anthropic Messages backend (`WithAnthropicURL`) is discovered
 through `GET /v1/models` with `x-api-key` and `anthropic-version` headers, or
 registered statically with `WithAnthropicModels`. Keys not scoped to a
 workspace also need `WithAnthropicWorkspace`, which sends
@@ -36,7 +38,18 @@ successfully loaded from the other. A model absent from the resulting map is
 rejected before a completion request is sent.
 
 Each `/models` and completion request uses the key belonging to its selected
-backend. An empty local key omits the `Authorization` header.
+backend. An empty local key omits the `Authorization` header. FIM completion
+endpoints retain Bearer authentication even when chat detection selects Messages.
+Inconclusive protocol probes preserve the previous selection and remain retryable;
+only definitive unsupported-endpoint results are cached as negative capabilities.
+Protocols are verified per model: the first request for each model on an unpinned
+provider probes it once, and explicit `Temperature` or `TopP` on an auto-detected
+Messages route use Chat Completions, which can carry them.
+
+Responses tool continuations should retain the original in-memory assistant
+message via `AppendResponse` or `ChatStreamAccumulator.Message()` so ordered opaque
+reasoning items survive replay. Explicit `Thinking(false)` uses automatic Chat
+fallback, or returns an unsupported-option error if Responses is pinned.
 
 Minimal request:
 
