@@ -30,6 +30,7 @@ func main() {
 	anthropicKey := flag.String("anthropic-key", envOr("DS4_ANTHROPIC_KEY", os.Getenv("ANTHROPIC_API_KEY")), "Anthropic backend API key")
 	anthropicWorkspace := flag.String("anthropic-workspace", os.Getenv("DS4_ANTHROPIC_WORKSPACE"), "anthropic-workspace-id header for keys not scoped to a workspace")
 	anthropicModels := flag.String("anthropic-models", os.Getenv("DS4_ANTHROPIC_MODELS"), "comma-separated models served by the Anthropic backend; skips /v1/models discovery")
+	protocol := flag.String("protocol", envOr("DS4_PROTOCOL", "auto"), "protocol for every provider: auto (probe anthropic, responses, chat), anthropic, responses, or chat")
 	model := flag.String("model", os.Getenv("DS4_MODEL"), "model to test (required)")
 	tests := flag.String("tests", "models,chat,json,stream,tools", "comma-separated checks: models,chat,json,stream,tools,thinking,prefix,fim,all")
 	timeout := flag.Duration("timeout", 3*time.Minute, "timeout for each check")
@@ -55,6 +56,10 @@ func main() {
 		if *anthropicModels != "" {
 			client.WithAnthropicModels(strings.Split(*anthropicModels, ",")...)
 		}
+	}
+
+	if err := applyProtocol(client, *protocol); err != nil {
+		fail(err.Error())
 	}
 
 	selected, err := parseChecks(*tests)
@@ -129,8 +134,35 @@ func parseChecks(value string) ([]string, error) {
 	return selected, nil
 }
 
+func applyProtocol(client *ds4.Client, value string) error {
+	var p ds4.Protocol
+	switch strings.ToLower(value) {
+	case "auto", "":
+		return nil
+	case "anthropic":
+		p = ds4.ProtocolAnthropic
+	case "responses":
+		p = ds4.ProtocolResponses
+	case "chat":
+		p = ds4.ProtocolChat
+	default:
+		return fmt.Errorf("unknown -protocol %q (want auto, anthropic, responses, or chat)", value)
+	}
+	client.WithOfficialProtocol(p).WithLocalProtocol(p).WithAnthropicProtocol(p)
+	return nil
+}
+
 func checkModels(ctx context.Context, client *ds4.Client, _ string) (string, error) {
-	return "Model discovery completed.", client.Ping()
+	err := client.Ping()
+	var out strings.Builder
+	out.WriteString("Model discovery completed.")
+	protocols := client.Protocols()
+	for _, name := range []string{"official", "local", "anthropic"} {
+		if p, ok := protocols[name]; ok {
+			fmt.Fprintf(&out, "\n%s protocol: %s", name, p)
+		}
+	}
+	return out.String(), err
 }
 
 func checkChat(ctx context.Context, client *ds4.Client, model string) (string, error) {

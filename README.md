@@ -52,8 +52,11 @@ resp, err := client.Chat().
 | Client | `WithAnthropicVersion(v)` | `2023-06-01` | Sets the `anthropic-version` header. |
 | Client | `WithAnthropicWorkspace(id)` | empty | Sends `anthropic-workspace-id`, required for keys not scoped to a workspace. |
 | Client | `WithAnthropicModels(names...)` | discover via `/v1/models` | Registers Anthropic-backend models statically, for servers without a models endpoint. |
+| Client | `WithOfficialProtocol(p)`, `WithLocalProtocol(p)`, `WithAnthropicProtocol(p)` | `ProtocolAuto` | Pins a provider to `ProtocolAnthropic`, `ProtocolResponses`, or `ProtocolChat`. The default probes at discovery time: Anthropic Messages, then OpenAI Responses, then Chat Completions. |
+| Client | `Protocols()` | n/a | Reports the protocol in use per provider (`official`, `local`, `anthropic`). |
 | Client | `WithHTTPClient(client)` | built-in `net/http` client | Replaces the HTTP transport; avoid a client-wide timeout because it limits streams. |
 | Client | `WithRetry(n)` | `0` | Retries retryable 429, 500, and 503 responses up to `n` additional times. |
+| Chat | `ToolResultWithImages(id, content, images...)`, `ImageURL(url, detail...)`, `ImageBase64(data, mediaType, detail...)`, `Message.WithImages(images...)` | none | Returns images from a tool call inside the tool message, on every protocol. |
 | Chat | `System(content)`, `SystemAppend(content)`, `User(content)`, `Assistant(content)`, `ToolResult(id, content)`, `AddMessage(message)`, `WithMessages(messages)` | one default system message | Composes or replaces the conversation history. |
 | Chat and FIM | `Model(name)` | `deepseek-flash` | Selects an advertised model. Official constants: `ModelDeepSeekV4Flash`, `ModelDeepSeekV4Pro`, `ModelDeepSeekV4FlashVisionExp`. |
 | Chat and FIM | `MaxTokens(n)` | API default | Limits generated tokens. FIM accepts `0` through `4096`. |
@@ -71,8 +74,71 @@ resp, err := client.Chat().
 | Chat | `WithImageBase64(data, mediaType, detail...)` | none | Encodes raw JPEG, PNG, GIF, or WebP bytes as an image attachment and automatically uses the vision model. |
 | FIM | `Prompt(text)` / `Suffix(text)` | prompt required; no suffix | Sets the text before and after the insertion point. |
 | FIM | `Echo()` | disabled | Includes the prompt in the response text. |
-| `ds4check` | `-api-key`, `-base-url`, `-local-url`, `-local-key`, `-anthropic-url`, `-anthropic-key`, `-anthropic-models`, `-model` | environment equivalents or empty | Selects the deployment and an explicitly named model. Environment equivalents are `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DS4_LOCAL_URL`, `DS4_LOCAL_KEY`, `DS4_ANTHROPIC_URL`, `DS4_ANTHROPIC_KEY` (falling back to `ANTHROPIC_API_KEY`), `DS4_ANTHROPIC_MODELS`, and `DS4_MODEL`. |
+| `ds4check` | `-api-key`, `-base-url`, `-local-url`, `-local-key`, `-anthropic-url`, `-anthropic-key`, `-anthropic-models`, `-protocol`, `-model` | environment equivalents or empty | Selects the deployment and an explicitly named model. Environment equivalents are `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DS4_LOCAL_URL`, `DS4_LOCAL_KEY`, `DS4_ANTHROPIC_URL`, `DS4_ANTHROPIC_KEY` (falling back to `ANTHROPIC_API_KEY`), `DS4_ANTHROPIC_MODELS`, `DS4_PROTOCOL`, and `DS4_MODEL`. |
 | `ds4check` | `-tests`, `-timeout`, `-retries` | `models,chat,json,stream,tools`; `3m`; `1` | Selects checks, sets a per-check deadline, and retries transient API failures. |
+
+## Images in tool results
+
+A tool can return images next to its text. The images travel inside the tool
+message, so the model reads them on its next turn:
+
+```go
+shot, _ := os.ReadFile("screenshot.png")
+resp, err := builder.
+    AppendResponse(prev).
+    ToolResultWithImages(call.ID, "Screenshot captured.",
+        ds4.ImageBase64(shot, "image/png")).
+    Do()
+```
+
+| Protocol | Wire format |
+|---|---|
+| Anthropic Messages | `tool_result.content` as `text` and `image` blocks |
+| OpenAI Responses | `function_call_output.output` as `input_text` and `input_image` items (`original` detail is sent as `high`) |
+| Chat Completions | tool message `content` as `text` and `image_url` parts; selects the vision model, and the server must accept image parts in tool messages |
+
+Images in tool results count toward the 600-image and 48 MiB request limits.
+Text-only tool results are unchanged.
+
+## Protocol detection
+
+Each provider (official, local, Anthropic) is probed the first time models are
+discovered, and again on every `Ping()`. The probe sends a one-token request, so
+it costs a few tokens:
+
+1. Anthropic Messages: `POST {base}/v1/messages`, then
+   `{base}/anthropic/v1/messages` (DeepSeek's endpoint).
+2. OpenAI Responses: `POST {base}/responses`, then `{base}/v1/responses`.
+3. Chat Completions, if neither answers with a valid response.
+
+Probes use canonical advertised model IDs, not display names or lookup aliases,
+and try additional candidates when a model is incompatible. Statically configured
+`WithAnthropicModels` retain their configured order. Model discovery still uses
+`GET /models` (`GET /v1/models` for the Anthropic provider). Missing models or
+inconclusive probes (including authentication failures, throttling, server errors,
+and network failures) preserve the previous protocol and allow a later retry.
+A definitive unsupported-endpoint verdict is cached until `Ping()`; ordinary
+model refreshes do not repeat successful or definitive probes.
+
+The provider-level result (`Protocols()`) reflects the model that verified it.
+A gateway may serve models over different protocols, so every other model on an
+unpinned provider is probed once, on its first request, and its own verdict is
+cached until `Ping()`. A rejection that names the model routes only that model to
+Chat Completions.
+
+Requests that the detected protocol cannot express (`LogProbs`, chat prefix
+completion, explicit `Temperature` or `TopP` and `JSONMode` on Anthropic, `Stop`
+or explicit `Thinking(false)` on Responses) are sent over Chat Completions instead. Pinning a protocol disables
+both probing and this fallback; pinned Responses rejects `Thinking(false)` rather
+than guessing whether the selected model supports disabling reasoning.
+FIM keeps completion-endpoint Bearer authentication regardless of chat detection.
+
+Responses requests forward configured sampling values and explicit tool strictness.
+For stateless Responses tool conversations, preserve replies with `AppendResponse`,
+or use `ChatStreamAccumulator.Message()` for streamed replies. These messages retain
+ordered opaque output items, including encrypted reasoning state when returned,
+for replay on the next Responses request. This private state is preserved in memory,
+not by JSON-marshalling the public message fields.
 
 ## Anthropic Messages backend
 
