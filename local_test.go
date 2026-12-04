@@ -17,6 +17,10 @@ import (
 func emptyOfficialModelsServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path != "/models" {
 			http.NotFound(w, r)
 			return
@@ -109,6 +113,10 @@ func TestSplitReasoning(t *testing.T) {
 func TestLocal_Chat_UsesChatEndpointAndDropsThinking(t *testing.T) {
 	official := emptyOfficialModelsServer(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 			return
@@ -185,6 +193,10 @@ func TestLocal_Chat_Stream_SplitsReasoning(t *testing.T) {
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 			return
@@ -227,6 +239,10 @@ func TestLocal_Chat_Stream_PreservesNativeReasoning(t *testing.T) {
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 			return
@@ -262,6 +278,10 @@ func TestLocal_Chat_Stream_PreservesNativeReasoning(t *testing.T) {
 func TestLocal_Chat_Stream_WithoutMarkersPassesThrough(t *testing.T) {
 	official := emptyOfficialModelsServer(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 			return
@@ -307,6 +327,10 @@ type localFIMRequest struct {
 func TestLocal_FIM(t *testing.T) {
 	official := emptyOfficialModelsServer(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 			return
@@ -370,6 +394,10 @@ func TestLocal_FIM(t *testing.T) {
 func TestLocal_FIM_RequiresEnabledFlag(t *testing.T) {
 	official := emptyOfficialModelsServer(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 	}))
 	defer srv.Close()
@@ -392,6 +420,10 @@ func TestLocal_FIM_Stream(t *testing.T) {
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"local-model"}]}`)
 			return
@@ -432,6 +464,10 @@ func TestLocal_FIM_Stream(t *testing.T) {
 func TestModelRouting_LocalOverridesOfficialAndCaches(t *testing.T) {
 	var officialModels, localModels, officialChats, localChats atomic.Int32
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/models":
 			officialModels.Add(1)
@@ -449,6 +485,10 @@ func TestModelRouting_LocalOverridesOfficialAndCaches(t *testing.T) {
 	defer official.Close()
 
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/models":
 			localModels.Add(1)
@@ -493,6 +533,10 @@ func TestModelRouting_LocalOverridesOfficialAndCaches(t *testing.T) {
 
 func TestModelRouting_LoadsEveryAdvertisedIdentifier(t *testing.T) {
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/models":
 			fmt.Fprint(w, `{"data":[{"id":"by-id","name":"by-name","model":"by-model","aliases":["by-alias"]}],"models":[{"id":"models-id","name":"models-name","model":"models-model","aliases":["models-alias"]}]}`)
@@ -519,6 +563,10 @@ func TestModelRouting_LoadsEveryAdvertisedIdentifier(t *testing.T) {
 func TestModelRouting_UnknownModelRefreshesOfficialBeforeUsingLocal(t *testing.T) {
 	var officialModels atomic.Int32
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/models":
 			if officialModels.Add(1) == 1 {
@@ -535,6 +583,10 @@ func TestModelRouting_UnknownModelRefreshesOfficialBeforeUsingLocal(t *testing.T
 	defer official.Close()
 
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/models":
 			fmt.Fprint(w, `{"data":[{"id":"local-only"}]}`)
@@ -562,6 +614,10 @@ func TestModelRouting_UnknownModelRefreshesOfficialBeforeUsingLocal(t *testing.T
 func TestModelRouting_DiscoveryFailureIsIndependent(t *testing.T) {
 	var officialChats atomic.Int32
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"official-model"}]}`)
 			return
@@ -571,6 +627,10 @@ func TestModelRouting_DiscoveryFailureIsIndependent(t *testing.T) {
 	}))
 	defer official.Close()
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		http.Error(w, "offline", http.StatusServiceUnavailable)
 	}))
 	defer local.Close()
@@ -591,6 +651,10 @@ func TestModelRouting_DiscoveryFailureIsIndependent(t *testing.T) {
 func TestModelRouting_RetriesFailedLlamaCppDiscovery(t *testing.T) {
 	var localModels, localChats atomic.Int32
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"deepseek-flash"}]}`)
 			return
@@ -600,6 +664,10 @@ func TestModelRouting_RetriesFailedLlamaCppDiscovery(t *testing.T) {
 	defer official.Close()
 
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/models":
 			if localModels.Add(1) == 1 {
@@ -632,6 +700,10 @@ func TestModelRouting_RetriesFailedLlamaCppDiscovery(t *testing.T) {
 func TestModelRouting_UnknownModelDoesNotSendCompletion(t *testing.T) {
 	var completions atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"known"}]}`)
 			return
@@ -653,6 +725,10 @@ func TestModelRouting_UnknownModelDoesNotSendCompletion(t *testing.T) {
 func TestModelRouting_ConcurrentFirstRequestsShareDiscovery(t *testing.T) {
 	var models, completions atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			models.Add(1)
 			time.Sleep(25 * time.Millisecond)

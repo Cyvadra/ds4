@@ -13,8 +13,23 @@ import (
 	"github.com/Cyvadra/ds4"
 )
 
+// isProbePath reports whether path is an Anthropic or Responses protocol probe
+// endpoint. Chat-only mock servers answer these with 404, as a real
+// chat-completions server would.
+func isProbePath(path string) bool {
+	switch path {
+	case "/v1/messages", "/anthropic/v1/messages", "/responses", "/v1/responses":
+		return true
+	}
+	return false
+}
+
 func withOfficialModels(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"},{"id":"deepseek-flash"}]}`)
