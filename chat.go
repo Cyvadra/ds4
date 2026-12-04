@@ -783,10 +783,10 @@ func (b *ChatBuilder) prepare(ctx context.Context) (*ChatRequest, backend, error
 	}
 	var target backend
 	if b.hasImages() && req.Model != b.model {
-		// Images select the DeepSeek vision model unless the chosen model is
-		// reached over the Anthropic or Responses protocol, which accept
-		// images natively.
-		if native, resolveErr := b.client.resolveBackend(ctx, b.model); resolveErr == nil && native.protocol != ProtocolChat {
+		// Only official Chat requests select the DeepSeek vision model.
+		// Local models and native image protocols retain the chosen model
+		// and backend, including local Chat Completions servers.
+		if native, resolveErr := b.client.resolveBackend(ctx, b.model); resolveErr == nil && (native.kind == backendLocal || native.protocol != ProtocolChat) {
 			req.Model = b.model
 			target = native
 		}
