@@ -290,6 +290,64 @@ func (b *ChatBuilder) ToolResult(toolCallID, content string) *ChatBuilder {
 	return b
 }
 
+// Image is an image attached to a tool result. Create one with ImageURL or
+// ImageBase64.
+type Image struct {
+	attachment imageAttachment
+}
+
+// ImageURL references a publicly accessible HTTP(S) image. detail is optional
+// and accepts the ImageDetail constants.
+func ImageURL(rawURL string, detail ...string) Image {
+	return Image{imageAttachment{url: rawURL, detail: optionalImageDetail(detail), detailArgs: len(detail)}}
+}
+
+// ImageBase64 embeds raw image bytes. mediaType must be image/jpeg, image/png,
+// image/gif, or image/webp. detail is optional and accepts the ImageDetail
+// constants.
+func ImageBase64(data []byte, mediaType string, detail ...string) Image {
+	imageData := make([]byte, len(data))
+	copy(imageData, data)
+	return Image{imageAttachment{data: imageData, mediaType: mediaType, detail: optionalImageDetail(detail), detailArgs: len(detail)}}
+}
+
+// WithImages returns a copy of a tool message carrying images. Build rejects
+// images on messages whose role is not RoleTool.
+func (m Message) WithImages(images ...Image) Message {
+	m.toolImages = append([]imageAttachment(nil), m.toolImages...)
+	for _, image := range images {
+		m.toolImages = append(m.toolImages, image.attachment)
+	}
+	return m
+}
+
+// ToolResultWithImages appends a tool result message that carries images next
+// to its text, so the model can read them. The images travel inside the tool
+// message on every protocol: Anthropic tool_result content blocks, Responses
+// function_call_output items, and Chat Completions content parts. content may
+// be empty. Like WithImageURL, tool images select the vision model on the
+// Chat Completions protocol.
+//
+//	screenshot, _ := os.ReadFile("shot.png")
+//	builder.ToolResultWithImages(call.ID, "Screenshot captured.",
+//	    ds4.ImageBase64(screenshot, "image/png"))
+func (b *ChatBuilder) ToolResultWithImages(toolCallID, content string, images ...Image) *ChatBuilder {
+	return b.AddMessage(Message{Role: RoleTool, Content: content, ToolCallID: toolCallID}.WithImages(images...))
+}
+
+// hasImages reports whether the request carries any user or tool image.
+func (b *ChatBuilder) hasImages() bool {
+	if len(b.images) > 0 {
+		return true
+	}
+	for _, message := range b.messages {
+		if len(message.toolImages) > 0 || len(message.imageInputs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // AddMessage appends a raw Message to the conversation.
 func (b *ChatBuilder) AddMessage(msg Message) *ChatBuilder {
 	b.messages = append(b.messages, msg)
@@ -475,6 +533,23 @@ func (b *ChatBuilder) Build() (*ChatRequest, error) {
 
 	messages := append([]Message(nil), b.messages...)
 	model := b.model
+	for index, message := range messages {
+		if len(message.toolImages) == 0 {
+			continue
+		}
+		if message.Role != RoleTool {
+			return nil, fmt.Errorf("ds4: chat: images may only be attached to tool messages, not %q", message.Role)
+		}
+		if err := validateImageAttachments(message.toolImages); err != nil {
+			return nil, err
+		}
+		existing := message.imageInputs
+		combined := make([]imageInput, 0, len(existing)+len(message.toolImages))
+		combined = append(combined, existing...)
+		combined = append(combined, makeImageInputs(message.toolImages)...)
+		messages[index].imageInputs = combined
+		messages[index].toolImages = nil
+	}
 	if len(b.images) > 0 {
 		finalUser := -1
 		for index := len(messages) - 1; index >= 0; index-- {
@@ -487,6 +562,17 @@ func (b *ChatBuilder) Build() (*ChatRequest, error) {
 			return nil, fmt.Errorf("ds4: chat: image attachments require a user message")
 		}
 		messages[finalUser].imageInputs = makeImageInputs(b.images)
+		model = ModelDeepSeekV4FlashVisionExp
+	}
+
+	imageCount := 0
+	for _, message := range messages {
+		imageCount += len(message.imageInputs)
+	}
+	if imageCount > maxImagesPerRequest {
+		return nil, fmt.Errorf("ds4: chat: at most %d images may be attached to one request", maxImagesPerRequest)
+	}
+	if imageCount > 0 {
 		model = ModelDeepSeekV4FlashVisionExp
 	}
 
@@ -510,7 +596,7 @@ func (b *ChatBuilder) Build() (*ChatRequest, error) {
 			req.ToolChoice = b.toolChoice
 		}
 	}
-	if len(b.images) > 0 {
+	if b.hasImages() {
 		body, err := json.Marshal(req)
 		if err != nil {
 			return nil, fmt.Errorf("ds4: chat: marshal image request: %w", err)
@@ -665,8 +751,11 @@ func (b *ChatBuilder) DoWithContext(ctx context.Context) (*ChatResponse, error) 
 	if err != nil {
 		return nil, err
 	}
-	if target.kind == backendAnthropic {
+	switch target.protocol {
+	case ProtocolAnthropic:
 		return b.doAnthropic(ctx, target, req)
+	case ProtocolResponses:
+		return b.doResponses(ctx, target, req)
 	}
 
 	data, err := b.client.doRequest(ctx, target, "POST", b.endpoint(target), req)
@@ -678,7 +767,7 @@ func (b *ChatBuilder) DoWithContext(ctx context.Context) (*ChatResponse, error) 
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, fmt.Errorf("ds4: unmarshal response: %w", err)
 	}
-	if target.kind == backendLocal {
+	if target.kind == backendLocal && target.protocol == ProtocolChat {
 		// Local servers send reasoning inline in content; restore the split.
 		splitLocalReasoning(&resp)
 	}
@@ -692,19 +781,29 @@ func (b *ChatBuilder) prepare(ctx context.Context) (*ChatRequest, backend, error
 	if err != nil {
 		return nil, backend{}, err
 	}
-	if len(b.images) > 0 && req.Model != b.model {
+	var target backend
+	if b.hasImages() && req.Model != b.model {
 		// Images select the DeepSeek vision model unless the chosen model is
-		// served by the Anthropic backend, which accepts images natively.
-		if target, err := b.client.resolveBackend(ctx, b.model); err == nil && target.kind == backendAnthropic {
+		// reached over the Anthropic or Responses protocol, which accept
+		// images natively.
+		if native, resolveErr := b.client.resolveBackend(ctx, b.model); resolveErr == nil && native.protocol != ProtocolChat {
 			req.Model = b.model
-			return req, target, nil
+			target = native
 		}
 	}
-	target, err := b.client.resolveBackend(ctx, req.Model)
-	if err != nil {
-		return nil, backend{}, err
+	if target.protocol == ProtocolAuto {
+		target, err = b.client.resolveBackend(ctx, req.Model)
+		if err != nil {
+			return nil, backend{}, err
+		}
 	}
-	if target.kind == backendLocal {
+	nativeMessages := target.kind == backendAnthropic && target.protocol == ProtocolAnthropic
+	if !nativeMessages && target.protocol != ProtocolChat && b.client.pins[target.kind] == ProtocolAuto && needsChatCompletions(req, target.protocol) {
+		// A probed protocol cannot express this request; Chat Completions
+		// can, so route it there rather than failing.
+		target.protocol, target.path = ProtocolChat, ""
+	}
+	if target.kind == backendLocal && target.protocol == ProtocolChat {
 		req.Thinking = nil
 		req.ReasoningEffort = ""
 	}
@@ -723,8 +822,11 @@ func (b *ChatBuilder) StreamWithContext(ctx context.Context, handler func(ChatSt
 	if err != nil {
 		return err
 	}
-	if target.kind == backendAnthropic {
+	switch target.protocol {
+	case ProtocolAnthropic:
 		return b.streamAnthropic(ctx, target, req, handler)
+	case ProtocolResponses:
+		return b.streamResponses(ctx, target, req, handler)
 	}
 	req.Stream = true
 	if b.includeUsage {
@@ -743,14 +845,14 @@ func (b *ChatBuilder) StreamWithContext(ctx context.Context, handler func(ChatSt
 		if err := json.Unmarshal(data, &chunk); err != nil {
 			return fmt.Errorf("ds4: unmarshal stream chunk: %w", err)
 		}
-		if target.kind == backendLocal {
+		if target.kind == backendLocal && target.protocol == ProtocolChat {
 			splitters = applyReasoningSplit(&chunk, splitters)
 		}
 		return handler(chunk)
 	}); err != nil {
 		return err
 	}
-	if target.kind == backendLocal {
+	if target.kind == backendLocal && target.protocol == ProtocolChat {
 		return flushReasoningSplit(splitters, handler)
 	}
 	return nil
@@ -773,4 +875,27 @@ func (b *ChatBuilder) endpoint(target backend) string {
 		}
 	}
 	return "/chat/completions"
+}
+
+// needsChatCompletions reports whether req uses a feature that only the Chat
+// Completions protocol can carry.
+func needsChatCompletions(req *ChatRequest, protocol Protocol) bool {
+	if req.LogProbs {
+		return true
+	}
+	for _, message := range req.Messages {
+		if message.Prefix {
+			return true
+		}
+	}
+	switch protocol {
+	case ProtocolAnthropic:
+		// The Messages translator cannot express sampling settings, so an
+		// explicit value would otherwise be dropped without notice.
+		return req.Temperature != nil || req.TopP != nil ||
+			req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object"
+	case ProtocolResponses:
+		return len(req.Stop) > 0 || req.Thinking != nil && req.Thinking.Type == "disabled"
+	}
+	return false
 }
