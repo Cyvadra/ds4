@@ -47,7 +47,7 @@ func anthropicServer(t *testing.T, messages func(w http.ResponseWriter, body map
 }
 
 func anthropicClient(official, anthropic *httptest.Server) *ds4.Client {
-	return ds4.New("k").WithBaseURL(official.URL).WithAnthropicURL(anthropic.URL).WithAnthropicKey("ak")
+	return ds4.New("k").WithBaseURL(official.URL).WithAnthropicURL(anthropic.URL).WithAnthropicKey("ak").WithAnthropicProtocol(ds4.ProtocolAnthropic)
 }
 
 func TestAnthropic_ChatTranslatesRequestAndResponse(t *testing.T) {
@@ -227,6 +227,10 @@ func TestAnthropic_UnsupportedFeatures(t *testing.T) {
 func TestAnthropic_RoutingPrecedenceAndStaticModels(t *testing.T) {
 	var officialChats, anthropicModelCalls atomic.Int32
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/models" {
 			fmt.Fprint(w, `{"data":[{"id":"shared"},{"id":"only-official"}]}`)
 			return
