@@ -20,6 +20,7 @@ type ChatStreamChunk struct {
 	// anthropicContent carries the complete assistant content on the final
 	// chunk of an Anthropic stream, for ChatStreamAccumulator.
 	anthropicContent json.RawMessage
+	responsesOutput  []json.RawMessage
 }
 
 // StreamChoice is one alternative within a streaming chunk.
@@ -132,12 +133,16 @@ type ChatStreamAccumulator struct {
 	finishReason     string
 	usage            *Usage
 	anthropicContent json.RawMessage
+	responsesOutput  []json.RawMessage
 }
 
 // Add folds chunk into the accumulated message. Only the first choice is used.
 func (a *ChatStreamAccumulator) Add(chunk ChatStreamChunk) {
 	if chunk.Usage != nil {
 		a.usage = chunk.Usage
+	}
+	if chunk.responsesOutput != nil {
+		a.responsesOutput = chunk.responsesOutput
 	}
 	if len(chunk.anthropicContent) > 0 {
 		a.anthropicContent = chunk.anthropicContent
@@ -176,6 +181,7 @@ func (a *ChatStreamAccumulator) Message() Message {
 		ReasoningContent: a.reasoning.String(),
 		ToolCalls:        append([]ToolCall(nil), a.toolCalls...),
 		anthropicContent: a.anthropicContent,
+		responsesOutput:  a.responsesOutput,
 	}
 }
 

@@ -69,10 +69,15 @@ type Message struct {
 	Prefix bool `json:"prefix,omitempty"`
 
 	imageInputs []imageInput
+	// toolImages are images attached to a tool result; Build validates them
+	// and converts them to imageInputs.
+	toolImages []imageAttachment
 	// anthropicContent holds the raw content blocks of an assistant message
 	// returned by the Anthropic backend, replayed verbatim so thinking
 	// signatures survive multi-turn tool use. It is never marshalled.
 	anthropicContent json.RawMessage
+	// responsesOutput preserves the complete ordered output for tool continuation.
+	responsesOutput []json.RawMessage
 }
 
 type imageInput struct {
@@ -82,7 +87,7 @@ type imageInput struct {
 
 type messageContentPart struct {
 	Type     string        `json:"type"`
-	Text     string        `json:"text"`
+	Text     *string       `json:"text,omitempty"`
 	ImageURL *imageURLPart `json:"image_url,omitempty"`
 }
 
@@ -101,7 +106,10 @@ func (m Message) MarshalJSON() ([]byte, error) {
 	}
 
 	parts := make([]messageContentPart, 0, len(m.imageInputs)+1)
-	parts = append(parts, messageContentPart{Type: "text", Text: m.Content})
+	if m.Content != "" || m.Role != RoleTool {
+		text := m.Content
+		parts = append(parts, messageContentPart{Type: "text", Text: &text})
+	}
 	for _, image := range m.imageInputs {
 		parts = append(parts, messageContentPart{
 			Type: "image_url",

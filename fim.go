@@ -209,6 +209,9 @@ func (b *FIMBuilder) DoWithContext(ctx context.Context) (*FIMResponse, error) {
 		return nil, errFIMAnthropic
 	}
 
+	// Completion endpoints retain Bearer authentication regardless of the
+	// protocol detected for chat on this provider.
+	target.protocol = ProtocolChat
 	if target.kind == backendLocal {
 		return b.doLocal(ctx, target, req)
 	}
@@ -264,6 +267,8 @@ func (b *FIMBuilder) StreamWithContext(ctx context.Context, handler func(FIMStre
 		return errFIMAnthropic
 	}
 
+	// Streaming completions use the same endpoint authentication as Do.
+	target.protocol = ProtocolChat
 	if target.kind == backendLocal {
 		if !b.client.localFIM {
 			return fmt.Errorf("ds4: fim: local backend has FIM disabled (call WithLocalFIM(true))")

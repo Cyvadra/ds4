@@ -38,6 +38,7 @@ type Client struct {
 	anthropicVersion   string
 	anthropicStatic    []string
 	anthropicWorkspace string
+	pins               [3]Protocol
 	httpClient         *http.Client
 	maxRetries         int
 	systemPrompt       string
@@ -53,6 +54,9 @@ type Client struct {
 	localErr           error
 	anthropicErr       error
 	lastForceRefreshAt time.Time
+	detected           [3]protocolChoice
+	modelChoices       map[modelKey]protocolChoice
+	modelProbing       map[modelKey]chan struct{}
 }
 
 // unknownModelRefreshCooldown bounds how often an unrecognized model name can
@@ -74,6 +78,11 @@ type backend struct {
 	apiKey    string
 	version   string
 	workspace string
+	// protocol selects the wire format; path is the endpoint for the
+	// Anthropic and Responses protocols (Chat Completions uses
+	// ChatBuilder.endpoint).
+	protocol Protocol
+	path     string
 }
 
 // New creates a new Client authenticated with apiKey. An optional defaultSystemPrompt
@@ -209,24 +218,24 @@ type modelList struct {
 	Models []modelEntry `json:"models"`
 }
 
-// Ping refreshes the official and local model lists. Discovery failures are
+// Ping refreshes the model lists and re-probes each provider's protocol. Discovery failures are
 // reported independently; models from a backend that succeeded remain usable.
 func (c *Client) Ping() error {
-	return c.refreshModels(context.Background(), true)
+	return c.refreshModels(context.Background(), true, true)
 }
 
 func (c *Client) resolveBackend(ctx context.Context, model string) (backend, error) {
 	c.modelsMu.Lock()
 	hadLoaded := c.modelsLoaded
 	c.modelsMu.Unlock()
-	c.refreshModels(ctx, false)
+	c.refreshModels(ctx, false, false)
 
 	c.modelsMu.Lock()
 	kind, ok := c.lookupModel(model)
 	discoveryErr := c.discoveryErrLocked()
 	c.modelsMu.Unlock()
 	if !ok && hadLoaded && c.shouldForceRefresh(discoveryErr) {
-		c.refreshModels(ctx, true)
+		c.refreshModels(ctx, true, false)
 		c.modelsMu.Lock()
 		kind, ok = c.lookupModel(model)
 		discoveryErr = c.discoveryErrLocked()
@@ -238,18 +247,34 @@ func (c *Client) resolveBackend(ctx context.Context, model string) (backend, err
 		}
 		return backend{}, fmt.Errorf("ds4: unknown model %q", model)
 	}
-	return c.backendFor(kind), nil
+	return c.resolveModelProtocol(ctx, kind, model), nil
 }
 
+// backendFor returns the provider's backend with its effective protocol. It
+// must be called without modelsMu held.
 func (c *Client) backendFor(kind backendKind) backend {
+	c.modelsMu.Lock()
+	detected := c.detected[kind]
+	c.modelsMu.Unlock()
+	b := c.baseBackend(kind)
+	b.protocol, b.path = c.effectiveProtocol(kind, detected)
+	return b
+}
+
+// baseBackend returns the provider's URL and credentials. Its protocol is the
+// one used for model discovery: Anthropic headers for the Anthropic provider,
+// Bearer otherwise.
+func (c *Client) baseBackend(kind backendKind) backend {
+	b := backend{kind: kind, version: c.anthropicVersion, workspace: c.anthropicWorkspace}
 	switch kind {
 	case backendLocal:
-		return backend{kind: kind, baseURL: c.localURL, apiKey: c.localKey}
+		b.baseURL, b.apiKey = c.localURL, c.localKey
 	case backendAnthropic:
-		return backend{kind: kind, baseURL: c.anthropicURL, apiKey: c.anthropicKey, version: c.anthropicVersion, workspace: c.anthropicWorkspace}
+		b.baseURL, b.apiKey, b.protocol = c.anthropicURL, c.anthropicKey, ProtocolAnthropic
 	default:
-		return backend{kind: kind, baseURL: c.baseURL, apiKey: c.apiKey}
+		b.baseURL, b.apiKey = c.baseURL, c.apiKey
 	}
+	return b
 }
 
 // discoveryErrLocked must be called with modelsMu held.
@@ -290,7 +315,7 @@ func (c *Client) shouldForceRefresh(discoveryErr error) bool {
 	return true
 }
 
-func (c *Client) refreshModels(ctx context.Context, force bool) error {
+func (c *Client) refreshModels(ctx context.Context, force, reprobe bool) error {
 	c.modelsMu.Lock()
 	for c.modelsLoading {
 		c.modelsCond.Wait()
@@ -304,22 +329,32 @@ func (c *Client) refreshModels(ctx context.Context, force bool) error {
 
 	officialModels := make(map[string]struct{})
 	localModels := make(map[string]struct{})
-	officialErr := c.loadModels(ctx, backend{kind: backendOfficial, baseURL: c.baseURL, apiKey: c.apiKey}, officialModels)
+	var candidates [3][]string
+	officialErr := c.loadModels(ctx, c.baseBackend(backendOfficial), officialModels, &candidates[backendOfficial])
 	var localErr error
 	if c.localURL != "" {
-		localErr = c.loadModels(ctx, c.backendFor(backendLocal), localModels)
+		localErr = c.loadModels(ctx, c.baseBackend(backendLocal), localModels, &candidates[backendLocal])
 	}
 	anthropicModels := make(map[string]struct{})
 	var anthropicErr error
 	if c.anthropicURL != "" {
 		if len(c.anthropicStatic) > 0 {
 			addModelNames(anthropicModels, c.anthropicStatic...)
+			candidates[backendAnthropic] = append([]string(nil), c.anthropicStatic...)
 		} else {
-			anthropicErr = c.loadModels(ctx, c.backendFor(backendAnthropic), anthropicModels)
+			anthropicErr = c.loadModels(ctx, c.baseBackend(backendAnthropic), anthropicModels, &candidates[backendAnthropic])
 		}
 	}
 
+	probed := c.probeProviders(ctx, candidates, reprobe)
+
 	c.modelsMu.Lock()
+	for kind, choice := range probed {
+		c.detected[kind] = choice
+	}
+	if reprobe {
+		c.modelChoices = nil
+	}
 	c.officialModels = officialModels
 	c.localModels = localModels
 	c.officialErr = officialErr
@@ -333,7 +368,7 @@ func (c *Client) refreshModels(ctx context.Context, force bool) error {
 	return errorsJoin(officialErr, localErr, anthropicErr)
 }
 
-func (c *Client) loadModels(ctx context.Context, target backend, models map[string]struct{}) error {
+func (c *Client) loadModels(ctx context.Context, target backend, models map[string]struct{}, candidates *[]string) error {
 	path := "/models"
 	if target.kind == backendAnthropic {
 		path = "/v1/models?limit=1000"
@@ -361,6 +396,17 @@ func (c *Client) loadModels(ctx context.Context, target backend, models map[stri
 		return fmt.Errorf("%s models: unmarshal response: %w", target.name(), err)
 	}
 	for _, model := range append(list.Data, list.Models...) {
+		// Display names and aliases remain routable, but are not wire IDs.
+		canonical := model.ID
+		if canonical == "" {
+			canonical = model.Model
+		}
+		if canonical == "" {
+			canonical = model.Name
+		}
+		if canonical != "" {
+			*candidates = append(*candidates, canonical)
+		}
 		addModelNames(models, model.ID, model.Name, model.Model)
 		addModelNames(models, model.Aliases...)
 		if target.kind == backendAnthropic {
@@ -407,7 +453,7 @@ func (b backend) name() string {
 
 // setAuth applies the credential headers expected by the backend's protocol.
 func (b backend) setAuth(req *http.Request) {
-	if b.kind == backendAnthropic {
+	if b.protocol == ProtocolAnthropic {
 		if b.apiKey != "" {
 			req.Header.Set("x-api-key", b.apiKey)
 		}

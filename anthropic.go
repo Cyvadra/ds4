@@ -34,17 +34,18 @@ type anthropicMessage struct {
 
 // anthropicBlock covers the content block fields ds4 reads and writes.
 type anthropicBlock struct {
-	Type      string                `json:"type"`
-	Text      string                `json:"text,omitempty"`
-	Thinking  string                `json:"thinking,omitempty"`
-	Signature string                `json:"signature,omitempty"`
-	Data      string                `json:"data,omitempty"`
-	ID        string                `json:"id,omitempty"`
-	Name      string                `json:"name,omitempty"`
-	Input     json.RawMessage       `json:"input,omitempty"`
-	ToolUseID string                `json:"tool_use_id,omitempty"`
-	Content   string                `json:"content,omitempty"`
-	Source    *anthropicImageSource `json:"source,omitempty"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+	Data      string          `json:"data,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	// Content is a string, or []anthropicBlock for tool results with images.
+	Content any                   `json:"content,omitempty"`
+	Source  *anthropicImageSource `json:"source,omitempty"`
 }
 
 type anthropicImageSource struct {
@@ -203,7 +204,20 @@ func anthropicBlocksFor(message Message) (string, []json.RawMessage, error) {
 			blocks = append(blocks, anthropicBlock{Type: "text", Text: message.Content})
 		}
 	case RoleTool:
-		blocks = append(blocks, anthropicBlock{Type: "tool_result", ToolUseID: message.ToolCallID, Content: message.Content})
+		result := anthropicBlock{Type: "tool_result", ToolUseID: message.ToolCallID}
+		if len(message.imageInputs) > 0 {
+			var parts []anthropicBlock
+			if message.Content != "" {
+				parts = append(parts, anthropicBlock{Type: "text", Text: message.Content})
+			}
+			for _, image := range message.imageInputs {
+				parts = append(parts, anthropicBlock{Type: "image", Source: anthropicImageSourceFor(image.URL)})
+			}
+			result.Content = parts
+		} else if message.Content != "" {
+			result.Content = message.Content
+		}
+		blocks = append(blocks, result)
 	case RoleAssistant:
 		role = RoleAssistant
 		if len(message.anthropicContent) > 0 {
@@ -324,7 +338,7 @@ func (b *ChatBuilder) doAnthropic(ctx context.Context, target backend, req *Chat
 	if err != nil {
 		return nil, err
 	}
-	data, err := b.client.doRequest(ctx, target, "POST", "/v1/messages", body)
+	data, err := b.client.doRequest(ctx, target, "POST", target.path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +382,7 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 		return err
 	}
 	body.Stream = true
-	stream, err := b.client.doStreamRequest(ctx, target, "POST", "/v1/messages", body)
+	stream, err := b.client.doStreamRequest(ctx, target, "POST", target.path, body)
 	if err != nil {
 		return err
 	}
