@@ -146,3 +146,26 @@ func TestResponsesRegressionStrictSamplingAndThinking(t *testing.T) {
 		}
 	}
 }
+
+// Providers such as DeepSeek return reasoning as reasoning_text content with an
+// empty summary; a non-streamed response must still expose it.
+func TestResponsesNonstreamReasoningText(t *testing.T) {
+	cases := map[string]struct{ item, want string }{
+		"reasoning_text": {`{"type":"reasoning","content":[{"type":"reasoning_text","text":"raw"}],"summary":[]}`, "raw"},
+		"summary":        {`{"type":"reasoning","summary":[{"type":"summary_text","text":"sum"}]}`, "sum"},
+		"summary wins":   {`{"type":"reasoning","content":[{"type":"reasoning_text","text":"raw"}],"summary":[{"type":"summary_text","text":"sum"}]}`, "sum"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var resp responsesResponse
+			body := `{"status":"completed","output":[` + tc.item + `,{"type":"message","content":[{"type":"output_text","text":"42"}]}]}`
+			if err := json.Unmarshal([]byte(body), &resp); err != nil {
+				t.Fatal(err)
+			}
+			got := fromResponsesResponse(&resp)
+			if got.ReasoningContent() != tc.want || got.Content() != "42" {
+				t.Fatalf("reasoning=%q content=%q", got.ReasoningContent(), got.Content())
+			}
+		})
+	}
+}

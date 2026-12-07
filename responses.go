@@ -321,11 +321,24 @@ func fromResponsesResponse(resp *responsesResponse) *ChatResponse {
 				content.WriteString(part.Refusal)
 			}
 		case "reasoning":
+			// OpenAI returns a reasoning summary; some providers instead
+			// return the raw text as reasoning_text content with no summary.
+			var texts []string
 			for _, part := range item.Summary {
+				texts = append(texts, part.Text)
+			}
+			if len(texts) == 0 {
+				for _, part := range item.Content {
+					if part.Type == "reasoning_text" {
+						texts = append(texts, part.Text)
+					}
+				}
+			}
+			for _, text := range texts {
 				if reasoning.Len() > 0 {
 					reasoning.WriteString("\n\n")
 				}
-				reasoning.WriteString(part.Text)
+				reasoning.WriteString(text)
 			}
 		case "function_call":
 			arguments := item.Args

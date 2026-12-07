@@ -569,8 +569,20 @@ or a resumable stream.
 `ds4check` makes billable requests to verify a real DeepSeek or
 OpenAI-compatible deployment. It checks `models`, `chat`, `json`, `stream`,
 and `tools` by default; add `thinking`, `prefix`, `fim`, or select `all`.
-It prints `PASS` or `FAIL` for each selected check and exits non-zero when any
-check fails.
+It prints `PASS`, `FAIL`, or `SKIP` for each selected check and exits non-zero
+when any check fails. A check that the pinned protocol cannot express is
+skipped, not failed: `prefix` on `-protocol responses`, and `json` on
+`-protocol anthropic`. With `-protocol responses`, thinking cannot be turned
+off, so the checks leave it at the server default and allow a larger token
+budget.
+
+The `chat` and `stream` checks ask the model to repeat a short token. The
+default system prompt makes some models answer unreliably when the token
+contains a hyphen, so the tokens are `ds4ok` and `ds4streamok`.
+
+DeepSeek serves Anthropic Messages under `/anthropic` and has no model listing
+there, so check it with
+`-anthropic-url https://api.deepseek.com/anthropic -anthropic-key "$DEEPSEEK_API_KEY" -anthropic-models deepseek-flash -protocol anthropic`.
 
 ```sh
 go run ./cmd/ds4check \

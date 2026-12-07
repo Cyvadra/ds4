@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -93,6 +94,10 @@ func main() {
 	failed := false
 	fmt.Println("Results:")
 	for _, result := range results {
+		if errors.Is(result.err, errSkip) {
+			fmt.Printf("[%s] SKIP: %v\n", result.name, result.err)
+			continue
+		}
 		if result.err != nil {
 			failed = true
 			fmt.Printf("[%s] FAIL: %v\n", result.name, result.err)
@@ -134,6 +139,33 @@ func parseChecks(value string) ([]string, error) {
 	return selected, nil
 }
 
+// responsesPinned is set when -protocol responses is used. That protocol
+// cannot express Thinking(false), so checks that do not exercise reasoning
+// leave thinking at the server default instead.
+var responsesPinned, anthropicPinned bool
+
+// budget scales a token limit for protocols where thinking cannot be disabled,
+// so reasoning does not consume the whole allowance before the answer.
+func budget(n int) int {
+	if responsesPinned {
+		return n * 16
+	}
+	return n
+}
+
+// errSkip marks a check the pinned protocol cannot express; it is reported as
+// SKIP and does not fail the run.
+var errSkip = errors.New("not supported on this protocol")
+
+// noThinking disables thinking for checks that do not exercise reasoning,
+// unless the pinned protocol cannot express it.
+func noThinking(b *ds4.ChatBuilder) *ds4.ChatBuilder {
+	if responsesPinned {
+		return b
+	}
+	return b.Thinking(false)
+}
+
 func applyProtocol(client *ds4.Client, value string) error {
 	var p ds4.Protocol
 	switch strings.ToLower(value) {
@@ -148,6 +180,8 @@ func applyProtocol(client *ds4.Client, value string) error {
 	default:
 		return fmt.Errorf("unknown -protocol %q (want auto, anthropic, responses, or chat)", value)
 	}
+	responsesPinned = p == ds4.ProtocolResponses
+	anthropicPinned = p == ds4.ProtocolAnthropic
 	client.WithOfficialProtocol(p).WithLocalProtocol(p).WithAnthropicProtocol(p)
 	return nil
 }
@@ -166,19 +200,22 @@ func checkModels(ctx context.Context, client *ds4.Client, _ string) (string, err
 }
 
 func checkChat(ctx context.Context, client *ds4.Client, model string) (string, error) {
-	response, err := client.Chat().Model(model).Thinking(false).User("Reply with exactly: ds4-ok").MaxTokens(16).DoWithContext(ctx)
+	response, err := noThinking(client.Chat().Model(model)).User("Reply with exactly: ds4ok").MaxTokens(budget(16)).DoWithContext(ctx)
 	if err != nil {
 		return "", err
 	}
 	output := formatChatResponse(response)
-	if !strings.Contains(strings.ToLower(response.Content()), "ds4-ok") {
-		return output, fmt.Errorf("expected ds4-ok, got %q", response.Content())
+	if !strings.Contains(strings.ToLower(response.Content()), "ds4ok") {
+		return output, fmt.Errorf("expected ds4ok, got %q", response.Content())
 	}
 	return output, nil
 }
 
 func checkJSON(ctx context.Context, client *ds4.Client, model string) (string, error) {
-	response, err := client.Chat().Model(model).Thinking(false).JSONMode().System(`Return JSON matching {"ok": boolean}.`).User("Return JSON with ok true.").MaxTokens(32).DoWithContext(ctx)
+	if anthropicPinned {
+		return "", errSkip
+	}
+	response, err := noThinking(client.Chat().Model(model)).JSONMode().System(`Return JSON matching {"ok": boolean}.`).User("Return JSON with ok true.").MaxTokens(budget(32)).DoWithContext(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -194,7 +231,7 @@ func checkJSON(ctx context.Context, client *ds4.Client, model string) (string, e
 
 func checkStream(ctx context.Context, client *ds4.Client, model string) (string, error) {
 	var content strings.Builder
-	err := client.Chat().Model(model).Thinking(false).User("Reply with exactly: ds4-stream-ok").MaxTokens(16).StreamWithContext(ctx, func(chunk ds4.ChatStreamChunk) error {
+	err := noThinking(client.Chat().Model(model)).User("Reply with exactly: ds4streamok").MaxTokens(budget(16)).StreamWithContext(ctx, func(chunk ds4.ChatStreamChunk) error {
 		for _, choice := range chunk.Choices {
 			content.WriteString(choice.Delta.Content)
 		}
@@ -203,8 +240,8 @@ func checkStream(ctx context.Context, client *ds4.Client, model string) (string,
 	if err != nil {
 		return content.String(), err
 	}
-	if !strings.Contains(strings.ToLower(content.String()), "ds4-stream-ok") {
-		return content.String(), fmt.Errorf("expected ds4-stream-ok, got %q", content.String())
+	if !strings.Contains(strings.ToLower(content.String()), "ds4streamok") {
+		return content.String(), fmt.Errorf("expected ds4streamok, got %q", content.String())
 	}
 	return content.String(), nil
 }
@@ -213,7 +250,7 @@ func checkTools(ctx context.Context, client *ds4.Client, model string) (string, 
 	tool := ds4.NewFunction("lookup_id", "Look up an integer ID", map[string]any{
 		"type": "object", "properties": map[string]any{"id": map[string]any{"type": "integer"}}, "required": []string{"id"},
 	})
-	response, err := client.Chat().Model(model).Thinking(false).Tool(tool).ToolChoice(map[string]any{"type": "function", "function": map[string]any{"name": "lookup_id"}}).User("Look up ID 37.").MaxTokens(64).DoWithContext(ctx)
+	response, err := noThinking(client.Chat().Model(model)).Tool(tool).ToolChoice(map[string]any{"type": "function", "function": map[string]any{"name": "lookup_id"}}).User("Look up ID 37.").MaxTokens(budget(64)).DoWithContext(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -260,7 +297,10 @@ func checkThinking(ctx context.Context, client *ds4.Client, model string) (strin
 }
 
 func checkPrefix(ctx context.Context, client *ds4.Client, model string) (string, error) {
-	response, err := client.Chat().Model(model).Thinking(false).User("Complete the arithmetic expression.").Prefix("1 + 1 = ").MaxTokens(16).DoWithContext(ctx)
+	if responsesPinned {
+		return "", errSkip
+	}
+	response, err := noThinking(client.Chat().Model(model)).User("Complete the arithmetic expression.").Prefix("1 + 1 = ").MaxTokens(budget(16)).DoWithContext(ctx)
 	if err != nil {
 		return "", err
 	}
