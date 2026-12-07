@@ -204,6 +204,7 @@ func TestLocal_Chat_Stream_SplitsReasoning(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range sseLines {
 			fmt.Fprintln(w, line)
+			fmt.Fprintln(w)
 		}
 	}))
 	defer srv.Close()
@@ -250,6 +251,7 @@ func TestLocal_Chat_Stream_PreservesNativeReasoning(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range sseLines {
 			fmt.Fprintln(w, line)
+			fmt.Fprintln(w)
 		}
 	}))
 	defer srv.Close()
@@ -288,7 +290,9 @@ func TestLocal_Chat_Stream_WithoutMarkersPassesThrough(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"id":"1","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":"stop"}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
+		fmt.Fprintln(w)
 	}))
 	defer srv.Close()
 
@@ -441,6 +445,7 @@ func TestLocal_FIM_Stream(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range sseLines {
 			fmt.Fprintln(w, line)
+			fmt.Fprintln(w)
 		}
 	}))
 	defer srv.Close()

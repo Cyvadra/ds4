@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -188,9 +190,13 @@ func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
 	return c
 }
 
-// WithRetry retries requests that fail with a retryable status (429, 500, 503)
-// up to n additional attempts, using exponential backoff with jitter and
-// honouring any Retry-After header. Retries are disabled by default.
+// WithRetry allows up to n additional attempts shared by retryable HTTP statuses
+// (429, 500, 503, 529) and conservative transient request-establishment errors
+// (connection reset/refused, broken pipe, temporary DNS, and transport timeouts
+// while the context is alive). It uses exponential backoff with jitter and
+// honours Retry-After for HTTP statuses. Response-body reads and established
+// streams are never retried. Retrying a send error may duplicate a request that
+// the server already received. Retries are disabled by default.
 func (c *Client) WithRetry(n int) *Client {
 	c.maxRetries = n
 	return c
@@ -520,7 +526,13 @@ func (c *Client) doRequest(ctx context.Context, target backend, method, path str
 	for attempt := 0; ; attempt++ {
 		resp, err := c.send(ctx, target, method, path, data, "application/json")
 		if err != nil {
-			return nil, err
+			if attempt >= c.maxRetries || !isTransientSendError(ctx, err) {
+				return nil, err
+			}
+			if err := waitBackoff(ctx, attempt, 0); err != nil {
+				return nil, err
+			}
+			continue
 		}
 
 		respData, readErr := io.ReadAll(resp.Body)
@@ -553,7 +565,13 @@ func (c *Client) doStreamRequest(ctx context.Context, target backend, method, pa
 	for attempt := 0; ; attempt++ {
 		resp, err := c.send(ctx, target, method, path, data, "text/event-stream")
 		if err != nil {
-			return nil, err
+			if attempt >= c.maxRetries || !isTransientSendError(ctx, err) {
+				return nil, err
+			}
+			if err := waitBackoff(ctx, attempt, 0); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if resp.StatusCode == http.StatusOK {
 			return resp.Body, nil
@@ -570,6 +588,23 @@ func (c *Client) doStreamRequest(ctx context.Context, target backend, method, pa
 			return nil, err
 		}
 	}
+}
+
+// isTransientSendError deliberately avoids matching error messages or ambiguous
+// EOFs: a failed send does not prove that the server did not process the request.
+func isTransientSendError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return !dnsErr.IsNotFound && (dnsErr.IsTemporary || dnsErr.IsTimeout)
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // waitBackoff sleeps before the next attempt, preferring the server's
@@ -602,7 +637,10 @@ func waitBackoff(ctx context.Context, attempt int, retryAfter time.Duration) err
 	}
 }
 
-// APIError is returned when the DeepSeek API responds with a non-200 status.
+// APIError is returned when the API responds with a non-200 HTTP status or
+// reports an error in an established stream. StatusCode is the actual HTTP
+// status: 200 for an error reported inside a successful SSE response. Such
+// stream errors are not retried.
 type APIError struct {
 	StatusCode int
 	Message    string `json:"message"`
@@ -614,7 +652,39 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
+	if e.StatusCode == http.StatusOK {
+		return fmt.Sprintf("ds4: stream error: %s", e.Message)
+	}
 	return fmt.Sprintf("ds4: HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+// streamErrorEnvelope reports an {"error": {...}} object sent inside an HTTP
+// 200 SSE stream. A null or absent error field is not an error.
+func streamErrorEnvelope(data []byte) (*APIError, bool) {
+	var probe struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(data, &probe) != nil {
+		return nil, false
+	}
+	raw := bytes.TrimSpace(probe.Error)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+	apiErr := &APIError{StatusCode: http.StatusOK}
+	var fields struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Param   string `json:"param"`
+		Code    any    `json:"code"`
+	}
+	if json.Unmarshal(raw, &fields) == nil {
+		apiErr.Message, apiErr.Type, apiErr.Param, apiErr.Code = fields.Message, fields.Type, fields.Param, fields.Code
+	}
+	if apiErr.Message == "" {
+		apiErr.Message = string(raw)
+	}
+	return apiErr, true
 }
 
 // statusOverloaded is the Anthropic API's non-standard "overloaded" status.

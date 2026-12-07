@@ -279,7 +279,7 @@ func (b *FIMBuilder) StreamWithContext(ctx context.Context, handler func(FIMStre
 		if err != nil {
 			return err
 		}
-		return streamFIM(body, handler)
+		return streamFIMWithContext(ctx, body, handler)
 	}
 
 	req.Stream = true
@@ -287,17 +287,35 @@ func (b *FIMBuilder) StreamWithContext(ctx context.Context, handler func(FIMStre
 	if err != nil {
 		return err
 	}
-	return streamFIM(body, handler)
+	return streamFIMWithContext(ctx, body, handler)
 }
 
 // streamFIM reads an SSE body and dispatches each chunk to handler.
 func streamFIM(body io.ReadCloser, handler func(FIMStreamChunk) error) error {
+	return streamFIMWithContext(context.Background(), body, handler)
+}
+
+func streamFIMWithContext(ctx context.Context, body io.ReadCloser, handler func(FIMStreamChunk) error) error {
 	defer body.Close()
-	return parseSSE(body, func(data []byte) error {
+	state := streamDelivery{ctx: ctx}
+	choices := choiceCompletion{}
+	done, err := parseSSE(body, func(data []byte) error {
+		if apiErr, ok := streamErrorEnvelope(data); ok {
+			state.parseErr = apiErr
+			return apiErr
+		}
 		var chunk FIMStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
-			return fmt.Errorf("ds4: unmarshal stream chunk: %w", err)
+			state.parseErr = fmt.Errorf("ds4: unmarshal stream chunk: %w", err)
+			return state.parseErr
 		}
-		return handler(chunk)
+		if chunk.ID != "" {
+			state.id = chunk.ID
+		}
+		for _, choice := range chunk.Choices {
+			choices.observe(choice.Index, choice.FinishReason)
+		}
+		return state.call(func() error { return handler(chunk) })
 	})
+	return state.result(ctx, ProtocolChat, done || choices.complete(), err)
 }

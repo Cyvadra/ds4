@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 	"time"
@@ -394,6 +393,7 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 	}
 	defer stream.Close()
 
+	state := streamDelivery{ctx: ctx}
 	var (
 		id, model string
 		created   = time.Now().Unix()
@@ -402,26 +402,30 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 		varOutput []json.RawMessage
 		finished  bool
 		emit      = func(delta Delta, finish *string, usage *Usage) error {
-			return handler(ChatStreamChunk{
-				ID:              id,
-				Object:          "chat.completion.chunk",
-				Created:         created,
-				Model:           model,
-				Choices:         []StreamChoice{{Delta: delta, FinishReason: finish}},
-				Usage:           usage,
-				responsesOutput: varOutput,
+			return state.call(func() error {
+				return handler(ChatStreamChunk{
+					ID:              id,
+					Object:          "chat.completion.chunk",
+					Created:         created,
+					Model:           model,
+					Choices:         []StreamChoice{{Delta: delta, FinishReason: finish}},
+					Usage:           usage,
+					responsesOutput: varOutput,
+				})
 			})
 		}
 	)
 
-	err = parseSSE(stream, func(data []byte) error {
+	_, err = parseSSE(stream, func(data []byte) error {
 		var event responsesStreamEvent
 		if err := json.Unmarshal(data, &event); err != nil {
-			return fmt.Errorf("ds4: unmarshal stream event: %w", err)
+			state.parseErr = fmt.Errorf("ds4: unmarshal stream event: %w", err)
+			return state.parseErr
 		}
 		switch event.Type {
 		case "response.created":
 			id, model = event.Response.ID, event.Response.Model
+			state.id = id
 			return emit(Delta{Role: RoleAssistant}, nil, nil)
 
 		case "response.output_item.added":
@@ -481,24 +485,24 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 				converted := event.Response.Usage.toUsage()
 				usage = &converted
 			}
-			return emit(Delta{}, &finish, usage)
+			if err := emit(Delta{}, &finish, usage); err != nil {
+				return err
+			}
+			return errSSETerminal
 
 		case "response.failed":
 			if e := event.Response.Error; e != nil {
-				return &APIError{Message: e.Message, Type: e.Code}
+				state.parseErr = &APIError{Message: e.Message, Type: e.Code}
+				return state.parseErr
 			}
-			return &APIError{Message: "response failed"}
+			state.parseErr = &APIError{Message: "response failed"}
+			return state.parseErr
 
 		case "error":
-			return &APIError{Message: event.Message, Type: event.Code}
+			state.parseErr = &APIError{Message: event.Message, Type: event.Code}
+			return state.parseErr
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if !finished {
-		return fmt.Errorf("ds4: responses stream ended before a terminal event: %w", io.ErrUnexpectedEOF)
-	}
-	return nil
+	return state.result(ctx, ProtocolResponses, finished, err)
 }

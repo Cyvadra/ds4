@@ -1116,6 +1116,7 @@ func TestClient_Chat_Stream(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range sseLines {
 			fmt.Fprintln(w, line)
+			fmt.Fprintln(w)
 		}
 	}))
 	defer srv.Close()
@@ -1140,7 +1141,9 @@ func TestClient_Chat_StreamToolCallIndex(t *testing.T) {
 	srv := httptest.NewServer(withOfficialModels(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{\"city\":\""}},{"index":1,"id":"call_b","type":"function","function":{"name":"time","arguments":"{\"zone\":\""}}]},"finish_reason":null}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
+		fmt.Fprintln(w)
 	}))
 	defer srv.Close()
 
@@ -1161,7 +1164,9 @@ func TestClient_Chat_StreamWithContext(t *testing.T) {
 	srv := httptest.NewServer(withOfficialModels(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"id":"1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
+		fmt.Fprintln(w)
 	}))
 	defer srv.Close()
 
@@ -1186,9 +1191,13 @@ func TestClient_Chat_Stream_NormalizesOpenRouterReasoning(t *testing.T) {
 	srv := httptest.NewServer(withOfficialModels(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"id":"1","choices":[{"index":0,"delta":{"reasoning":"first "},"finish_reason":null}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"second "}]},"finish_reason":null}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"third"},"finish_reason":"stop"}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
+		fmt.Fprintln(w)
 	}))
 	defer srv.Close()
 
@@ -1211,7 +1220,9 @@ func TestClient_Chat_Stream_HandlerError(t *testing.T) {
 	srv := httptest.NewServer(withOfficialModels(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"id":"1","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}`)
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
+		fmt.Fprintln(w)
 	}))
 	defer srv.Close()
 
@@ -1281,6 +1292,7 @@ func TestClient_FIM_Stream(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range sseLines {
 			fmt.Fprintln(w, line)
+			fmt.Fprintln(w)
 		}
 	}))
 	defer srv.Close()

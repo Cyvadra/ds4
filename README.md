@@ -55,7 +55,7 @@ resp, err := client.Chat().
 | Client | `WithOfficialProtocol(p)`, `WithLocalProtocol(p)`, `WithAnthropicProtocol(p)` | `ProtocolAuto` | Pins a provider to `ProtocolAnthropic`, `ProtocolResponses`, or `ProtocolChat`. The default probes at discovery time: Anthropic Messages, then OpenAI Responses, then Chat Completions. |
 | Client | `Protocols()` | n/a | Reports the protocol in use per provider (`official`, `local`, `anthropic`). |
 | Client | `WithHTTPClient(client)` | built-in `net/http` client | Replaces the HTTP transport; avoid a client-wide timeout because it limits streams. |
-| Client | `WithRetry(n)` | `0` | Retries retryable 429, 500, and 503 responses up to `n` additional times. |
+| Client | `WithRetry(n)` | `0` | Retries eligible HTTP statuses (429, 500, 503, 529) and recognized transient request-establishment failures up to `n` additional times; never restarts an opened stream. |
 | Chat | `ToolResultWithImages(id, content, images...)`, `ImageURL(url, detail...)`, `ImageBase64(data, mediaType, detail...)`, `Message.WithImages(images...)` | none | Returns images from a tool call inside the tool message, on every protocol. |
 | Chat | `System(content)`, `SystemAppend(content)`, `User(content)`, `Assistant(content)`, `ToolResult(id, content)`, `AddMessage(message)`, `WithMessages(messages)` | one default system message | Composes or replaces the conversation history. |
 | Chat and FIM | `Model(name)` | `deepseek-flash` | Selects an advertised model. Official constants: `ModelDeepSeekV4Flash`, `ModelDeepSeekV4Pro`, `ModelDeepSeekV4FlashVisionExp`. |
@@ -400,6 +400,56 @@ err := client.Chat().
     })
 ```
 
+A streaming method returns success only after protocol completion: Chat/FIM
+accept `[DONE]`, or clean EOF after all observed choices have nonempty finish
+reasons; Anthropic requires `message_stop`; Responses requires
+`response.completed` or `response.incomplete`. A normal terminal outcome can
+still mean a token limit or incomplete model response—inspect the finish reason.
+
+To keep partial output without mistaking it for a complete assistant message:
+
+```go
+var acc ds4.ChatStreamAccumulator
+err := client.Chat().User("Tell me a short story.").Stream(func(chunk ds4.ChatStreamChunk) error {
+    acc.Add(chunk)
+    return nil
+})
+if err != nil {
+    var interrupted *ds4.StreamInterruptedError
+    if errors.As(err, &interrupted) {
+        fmt.Printf("Interrupted %s response %q (chunks delivered: %t)\n",
+            interrupted.Protocol, interrupted.ResponseID, interrupted.ChunksDelivered)
+        fmt.Print(acc.Message().Content) // partial display only, not safe replay
+    }
+    return err
+}
+message := acc.Message() // accept/replay or execute tool calls only after success
+_ = message
+```
+
+SSE events must be separated by a blank line. Data fields support the standard
+optional space after `data:` and multiline data fields are joined with newlines;
+unseparated consecutive `data:` lines form one event, not multiple events. An
+unterminated final event is discarded on EOF. This may require fixing a
+nonconforming provider or proxy that previously sent one event per line.
+
+The example uses the standard-library `errors` package. Premature EOF matches
+`errors.Is(err, io.ErrUnexpectedEOF)`; transport read failures retain their cause.
+Callback errors are returned unchanged, and cancellation, invalid event data,
+and upstream API errors remain distinct from `StreamInterruptedError`.
+`ChunksDelivered` means a callback returned successfully, including role-only or
+usage-only chunks; even a failing callback might already have performed side
+effects. `FinishReason()` alone does not prove stream completion. Partial tool
+arguments and partial native provider state are not safe to execute or replay.
+Anthropic tool input must be a JSON object: invalid or incomplete arguments fail
+the stream rather than silently becoming `{}`. If input deltas are present,
+their concatenation is authoritative over the initial tool-block input.
+
+**Retry** starts another request attempt. **Resume** reconnects to the same
+server-side generation (not currently provided). **Continue** starts a new
+prefix-completion generation using existing assistant content; it is not network
+resumption and is never invoked automatically on interruption.
+
 ## Fill-In-the-Middle
 
 FIM is a beta completion API for generating text between a prefix and suffix.
@@ -495,13 +545,24 @@ Network and API failures are standard Go errors. API responses can be
 inspected as `*ds4.APIError`:
 
 ```go
-if apiErr, ok := err.(*ds4.APIError); ok {
+var apiErr *ds4.APIError
+if errors.As(err, &apiErr) {
     fmt.Println(apiErr.StatusCode, apiErr.Message)
 }
 ```
 
-Retries use exponential backoff with jitter and honor `Retry-After` for 429,
-500, and 503 responses.
+Retries are disabled by default. `WithRetry(n)` allows at most `n` additional
+attempts per request helper, sharing one budget across eligible status errors
+(429, 500, 503, 529) and recognized transient request-establishment failures.
+Retries use exponential backoff with jitter and honor `Retry-After`.
+Cancellation/deadlines, permanent DNS/TLS/configuration failures, and unknown
+transport errors are not retried. Neither successful-response body reads nor
+opened streaming responses are retried, even before their first content chunk.
+Discovery, protocol probes, and routing fallbacks remain separate operations.
+
+A retried POST may already have reached the provider, so another attempt can
+duplicate upstream computation or billing. This is not an exactly-once guarantee
+or a resumable stream.
 
 ## Live deployment checker
 

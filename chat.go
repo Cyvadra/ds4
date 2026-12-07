@@ -840,22 +840,38 @@ func (b *ChatBuilder) StreamWithContext(ctx context.Context, handler func(ChatSt
 	defer body.Close()
 
 	var splitters []*reasoningSplitter
-	if err := parseSSE(body, func(data []byte) error {
+	state := streamDelivery{ctx: ctx}
+	choices := choiceCompletion{}
+	emit := func(chunk ChatStreamChunk) error {
+		return state.call(func() error { return handler(chunk) })
+	}
+	done, readErr := parseSSE(body, func(data []byte) error {
+		if apiErr, ok := streamErrorEnvelope(data); ok {
+			state.parseErr = apiErr
+			return apiErr
+		}
 		var chunk ChatStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
-			return fmt.Errorf("ds4: unmarshal stream chunk: %w", err)
+			state.parseErr = fmt.Errorf("ds4: unmarshal stream chunk: %w", err)
+			return state.parseErr
+		}
+		if chunk.ID != "" {
+			state.id = chunk.ID
+		}
+		for _, choice := range chunk.Choices {
+			choices.observe(choice.Index, choice.FinishReason)
 		}
 		if target.kind == backendLocal && target.protocol == ProtocolChat {
 			splitters = applyReasoningSplit(&chunk, splitters)
 		}
-		return handler(chunk)
-	}); err != nil {
-		return err
+		return emit(chunk)
+	})
+	if state.callbackErr == nil && state.parseErr == nil && ctx.Err() == nil && target.kind == backendLocal && target.protocol == ProtocolChat {
+		if err := flushReasoningSplit(splitters, emit); err != nil {
+			return err
+		}
 	}
-	if target.kind == backendLocal && target.protocol == ProtocolChat {
-		return flushReasoningSplit(splitters, handler)
-	}
-	return nil
+	return state.result(ctx, ProtocolChat, done || choices.complete(), readErr)
 }
 
 func (b *ChatBuilder) endpoint(target backend) string {
