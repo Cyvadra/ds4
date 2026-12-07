@@ -433,6 +433,7 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 		doneItems = map[int]responsesItem{}
 		varOutput []json.RawMessage
 		finished  bool
+		failed    bool
 		lastSeq   int64
 		canResume = resumeAttempts > 0
 	)
@@ -540,6 +541,7 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 				return errSSETerminal
 
 			case "response.failed":
+				failed = true
 				if e := event.Response.Error; e != nil {
 					state.parseErr = &APIError{Message: e.Message, Type: e.Code}
 					return state.parseErr
@@ -560,30 +562,45 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 	if err != nil {
 		return err
 	}
-	for attempt := 0; ; attempt++ {
-		err = consume(stream)
-		var interrupted *StreamInterruptedError
-		if err == nil || resumeAttempts <= 0 || !errors.As(err, &interrupted) {
-			return err
-		}
-		if !canResume || id == "" || lastSeq == 0 {
-			// Nothing to reconnect to: the provider did not store the
-			// response, or it never gave us a cursor.
-			return err
-		}
-		if attempt >= resumeAttempts {
-			return withResumeAttempts(interrupted, attempt)
-		}
-		if attempt > 0 {
-			if err := waitBackoff(ctx, attempt-1, 0); err != nil {
+	// reconnect consumes stream and, after a transport interruption, resumes
+	// the same background response from the last sequence number.
+	reconnect := func(stream io.ReadCloser) error {
+		for attempt := 0; ; attempt++ {
+			err := consume(stream)
+			var interrupted *StreamInterruptedError
+			if err == nil || resumeAttempts <= 0 || !errors.As(err, &interrupted) {
 				return err
 			}
-		}
-		stream, err = b.resumeResponses(ctx, target, id, lastSeq)
-		if err != nil {
-			return withResumeFailure(interrupted, attempt+1, err)
+			if !canResume || id == "" || lastSeq == 0 {
+				// Nothing to reconnect to: the provider did not store the
+				// response, or it never gave us a cursor.
+				return err
+			}
+			if attempt >= resumeAttempts {
+				return withResumeAttempts(interrupted, attempt)
+			}
+			if attempt > 0 {
+				if err := waitBackoff(ctx, attempt-1, 0); err != nil {
+					return err
+				}
+			}
+			stream, err = b.resumeResponses(ctx, target, id, lastSeq)
+			if err != nil {
+				// A caller cancellation during reconnect is not an interruption.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				return withResumeFailure(interrupted, attempt+1, err)
+			}
 		}
 	}
+	err = reconnect(stream)
+	// A background response outlives the connection, so one the caller or the
+	// library abandoned would keep generating (and billing) on the server.
+	if err != nil && resumeAttempts > 0 && canResume && id != "" && !finished && !failed {
+		b.cancelResponse(ctx, target, id)
+	}
+	return err
 }
 
 // resumeResponses re-opens a stored background response after sequence after.
@@ -594,11 +611,27 @@ func (b *ChatBuilder) resumeResponses(ctx context.Context, target backend, id st
 	return b.client.doStreamRequest(ctx, target, http.MethodGet, path, nil)
 }
 
+// cancelResponseTimeout bounds the best-effort cancel request sent when a
+// resumable stream is abandoned, so a cancelled caller is not held up long.
+const cancelResponseTimeout = 5 * time.Second
+
+// cancelResponse asks the provider to stop a background response. It runs even
+// after the caller's context is cancelled and ignores failures: the provider
+// may not support cancellation, or the response may already be finished.
+func (b *ChatBuilder) cancelResponse(ctx context.Context, target backend, id string) {
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelResponseTimeout)
+	defer cancel()
+	path := strings.TrimRight(target.path, "/") + "/" + url.PathEscape(id) + "/cancel"
+	resp, err := b.client.send(cancelCtx, target, http.MethodPost, path, nil, "application/json")
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
+}
+
 // withResumeAttempts reports how many reconnects were tried before giving up.
 func withResumeAttempts(interrupted *StreamInterruptedError, attempts int) error {
-	if attempts == 0 {
-		return interrupted
-	}
 	decorated := *interrupted
 	decorated.ResumeAttempts = attempts
 	return &decorated

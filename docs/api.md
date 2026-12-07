@@ -244,7 +244,9 @@ retried, and a following `[DONE]` does not turn it into success.
 Anthropic tool input must be a JSON object. Streamed `input_json_delta` data is
 authoritative when present; otherwise the `content_block_start` input is used,
 and absent input becomes `{}`. Invalid input, or input deltas for unknown or
-non-tool blocks, fail the stream before final replay content is emitted.
+non-tool blocks, fail the stream before final replay content is emitted. A
+response stopped by `max_tokens` is the exception: input truncated mid-JSON
+becomes `{}` in the replay and the stream finishes with `length`.
 
 ### Resumable Responses streaming
 
@@ -268,9 +270,14 @@ reports how many reconnects were made, and `ResumeError` carries the last
 reconnect failure.
 Reconnection applies only to the Responses protocol; Chat Completions and
 Anthropic streams reject the option, as do `Do` and `DoWithContext`. Because
-`store: true` is set, the provider retains the request and output, and an
-abandoned background response keeps generating until it completes or expires;
-the library sends no cancel request.
+`store: true` is set, the provider retains the request and output. A background
+response keeps generating after the connection closes, so when a resumable
+stream ends without a terminal event (context cancellation, a handler error, or
+exhausted or failed reconnects) the library sends
+`POST <responses path>/{id}/cancel`. The request is best-effort: it uses a
+5-second timeout detached from the caller's cancelled context, and its result is
+ignored. Streams that reach `response.completed`, `response.incomplete`, or
+`response.failed` are not cancelled.
 
 Retry means a new request attempt; resume means reconnecting to the same server
 response (opt in on Responses with `ResumeStream`); `Continue()` means a new

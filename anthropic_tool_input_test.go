@@ -126,3 +126,20 @@ func TestAnthropicToolInputCallbackError(t *testing.T) {
 		t.Fatalf("callback identity lost: %v", err)
 	}
 }
+
+// A response cut off by max_tokens may end inside a tool's input. That is a
+// normal "length" finish: the stream completes and the native replay uses {}.
+func TestAnthropicToolInputTruncatedByMaxTokens(t *testing.T) {
+	events := []string{reliabilityAnthStart, toolStart(0, "a", `{}`), toolDelta(0, `{"id":`),
+		`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`, reliabilityAnthStop}
+	acc, err := runAnthropicTools(t, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc.FinishReason() != "length" {
+		t.Fatalf("finish = %q", acc.FinishReason())
+	}
+	if native := nativeToolInputs(t, acc); len(native) != 1 || native[0] != `{}` {
+		t.Fatalf("native = %q", native)
+	}
+}

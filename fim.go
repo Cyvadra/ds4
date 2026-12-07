@@ -290,11 +290,7 @@ func (b *FIMBuilder) StreamWithContext(ctx context.Context, handler func(FIMStre
 	return streamFIMWithContext(ctx, body, handler)
 }
 
-// streamFIM reads an SSE body and dispatches each chunk to handler.
-func streamFIM(body io.ReadCloser, handler func(FIMStreamChunk) error) error {
-	return streamFIMWithContext(context.Background(), body, handler)
-}
-
+// streamFIMWithContext reads an SSE body and dispatches each chunk to handler.
 func streamFIMWithContext(ctx context.Context, body io.ReadCloser, handler func(FIMStreamChunk) error) error {
 	defer body.Close()
 	state := streamDelivery{ctx: ctx}

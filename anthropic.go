@@ -491,7 +491,10 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 			return nil
 
 		case "message_stop":
-			content, err := assembleAnthropicContent(blocks, order)
+			// A response cut off by max_tokens can end inside a tool's input;
+			// that is a normal "length" finish, not a protocol error.
+			truncated := stopReason == "max_tokens"
+			content, err := assembleAnthropicContent(blocks, order, truncated)
 			if err != nil {
 				state.parseErr = err
 				return err
@@ -503,7 +506,10 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 				if block.block.Type != "tool_use" || block.hasInputDelta {
 					continue
 				}
-				input, _ := anthropicToolInput(block)
+				input, err := anthropicToolInput(block)
+				if err != nil {
+					input = json.RawMessage("{}")
+				}
 				if err := emitDeltas(Delta{ToolCalls: []StreamToolCall{{
 					Index:    block.toolIndex,
 					Function: FunctionCall{Arguments: string(input)},
@@ -551,7 +557,10 @@ func anthropicToolInput(state *anthropicStreamBlock) (json.RawMessage, error) {
 	return json.RawMessage(input), nil
 }
 
-func assembleAnthropicContent(blocks map[int]*anthropicStreamBlock, order []int) (json.RawMessage, error) {
+// assembleAnthropicContent rebuilds the native content blocks for replay.
+// When truncated is set, a tool input left incomplete by max_tokens is
+// replaced with {} rather than failing the stream.
+func assembleAnthropicContent(blocks map[int]*anthropicStreamBlock, order []int, truncated bool) (json.RawMessage, error) {
 	raw := make([]map[string]any, 0, len(order))
 	for _, index := range order {
 		state := blocks[index]
@@ -566,7 +575,10 @@ func assembleAnthropicContent(blocks map[int]*anthropicStreamBlock, order []int)
 		case "tool_use":
 			input, err := anthropicToolInput(state)
 			if err != nil {
-				return nil, err
+				if !truncated {
+					return nil, err
+				}
+				input = json.RawMessage("{}")
 			}
 			raw = append(raw, map[string]any{"type": "tool_use", "id": block.ID, "name": block.Name, "input": input})
 		}

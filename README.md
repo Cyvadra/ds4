@@ -443,7 +443,9 @@ usage-only chunks; even a failing callback might already have performed side
 effects. `FinishReason()` alone does not prove stream completion. Partial tool
 arguments and partial native provider state are not safe to execute or replay.
 Anthropic tool input must be a JSON object: invalid or incomplete arguments fail
-the stream rather than silently becoming `{}`. If input deltas are present,
+the stream rather than silently becoming `{}`. The exception is a response cut
+off by `max_tokens`, which finishes with `length` and replays the truncated
+tool input as `{}`. If input deltas are present,
 their concatenation is authoritative over the initial tool-block input.
 
 **Retry** starts another request attempt. **Resume** reconnects to the same
@@ -459,8 +461,11 @@ DeepSeek ignores background mode, and OpenRouter's Responses proxy rejects
 storage, so resumable streaming is currently only usable with providers that
 implement stored background responses. `ResumeAttempts` counts reconnects that
 were made, and `ResumeError` records why the last one could not be opened. Because the
-response is stored, the provider retains the request and output, and an
-abandoned background response keeps generating. **Continue** starts a new
+response is stored, the provider retains the request and output. A background
+response keeps generating after the connection closes, so when a resumable
+stream ends without a terminal event (cancellation, a handler error, or failed
+reconnects) the library sends a best-effort `POST .../responses/{id}/cancel`,
+even after the caller's context is cancelled. **Continue** starts a new
 prefix-completion generation using existing assistant content; it is not network
 resumption and is never invoked automatically on interruption.
 

@@ -412,6 +412,12 @@ func (b *ChatBuilder) Continue(extraTokens int) *ChatBuilder {
 // returned unchanged. Providers that ignore background mode (DeepSeek and most
 // Responses proxies) never expose the capability. Store:true also means the
 // provider keeps the request and response on its servers.
+//
+// A background response keeps generating after the connection closes, so when
+// the stream ends without a terminal event (context cancellation, a handler
+// error, or failed reconnects) the library sends a best-effort
+// POST <responses path>/{id}/cancel, bounded by a short timeout and run even
+// after ctx is cancelled. Its failure is ignored.
 func (b *ChatBuilder) ResumeStream(attempts int) *ChatBuilder {
 	b.resumeAttempts = attempts
 	return b
