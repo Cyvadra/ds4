@@ -2,7 +2,10 @@ package ds4
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -93,25 +96,174 @@ type FIMStreamChoice struct {
 	FinishReason *string `json:"finish_reason"`
 }
 
-// parseSSE reads an SSE (text/event-stream) response and calls handler for each
-// "data: ..." line. It stops when it sees "data: [DONE]" or the reader is exhausted.
-func parseSSE(r io.Reader, handler func([]byte) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		payload := strings.TrimPrefix(line, "data: ")
-		if payload == "[DONE]" {
-			break
-		}
-		if err := handler([]byte(payload)); err != nil {
+// StreamInterruptedError reports a transport interruption after a streaming
+// response was opened. Partial output remains owned by the caller. It is not a
+// resumable checkpoint, and the library never automatically restarts this stream.
+type StreamInterruptedError struct {
+	Protocol   Protocol
+	ResponseID string
+	// ChunksDelivered is true if at least one callback returned successfully.
+	// A failing callback may also have performed side effects.
+	ChunksDelivered bool
+	Err             error
+}
+
+func (e *StreamInterruptedError) Error() string {
+	return fmt.Sprintf("ds4: %s stream interrupted: %v", e.Protocol, e.Err)
+}
+
+func (e *StreamInterruptedError) Unwrap() error { return e.Err }
+
+// streamDelivery tracks callback origin independently of the error's type.
+type streamDelivery struct {
+	delivered   bool
+	callbackErr error
+	// parseErr identifies protocol/decoding failures, which are not transport interruptions.
+	parseErr error
+	id       string
+}
+
+func (s *streamDelivery) call(fn func() error) error {
+	if err := fn(); err != nil {
+		s.callbackErr = err
+		return err
+	}
+	s.delivered = true
+	return nil
+}
+
+func (s *streamDelivery) result(ctx context.Context, protocol Protocol, complete bool, err error) error {
+	if s.callbackErr != nil {
+		return s.callbackErr
+	}
+	if err != nil {
+		if s.parseErr != nil {
 			return err
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	} else if complete {
+		return nil
+	} else {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err = io.ErrUnexpectedEOF
 	}
-	return scanner.Err()
+	return &StreamInterruptedError{Protocol: protocol, ResponseID: s.id, ChunksDelivered: s.delivered, Err: err}
+}
+
+// choiceCompletion supports compatible providers that omit [DONE] but finish
+// every observed choice before clean EOF. Usage-only chunks add no choices.
+type choiceCompletion map[int]bool
+
+func (c choiceCompletion) observe(index int, finish *string) {
+	if _, ok := c[index]; !ok {
+		c[index] = false
+	}
+	if finish != nil && *finish != "" {
+		c[index] = true
+	}
+}
+func (c choiceCompletion) complete() bool {
+	if len(c) == 0 {
+		return false
+	}
+	for _, done := range c {
+		if !done {
+			return false
+		}
+	}
+	return true
+}
+
+// errSSETerminal is internal; callback errors with this value are still retained
+// by streamDelivery and must not be mistaken for successful completion.
+var errSSETerminal = errors.New("ds4: internal SSE terminal")
+
+const maxSSEEventSize = 4 * 1024 * 1024
+
+// splitSSELine recognizes all SSE line endings, including a CRLF split across
+// reads. An unterminated final line is returned, but never dispatches an event.
+func splitSSELine(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	for i, b := range data {
+		switch b {
+		case '\n':
+			return i + 1, data[:i], nil
+		case '\r':
+			if i+1 == len(data) && !atEOF {
+				return 0, nil, nil
+			}
+			n := i + 1
+			if n < len(data) && data[n] == '\n' {
+				n++
+			}
+			return n, data[:i], nil
+		}
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+// parseSSE dispatches data only at blank lines and reports whether [DONE] was
+// observed. Pending data is discarded at EOF or reader failure. Native adapters
+// stop with errSSETerminal after their protocol-specific terminal event.
+func parseSSE(r io.Reader, handler func([]byte) error) (bool, error) {
+	scanner := bufio.NewScanner(r)
+	// Allow the data prefix, initial BOM and line ending beyond the payload cap;
+	// bound non-data lines as well so comments cannot grow memory indefinitely.
+	scanner.Buffer(make([]byte, 64*1024), maxSSEEventSize+16)
+	scanner.Split(splitSSELine)
+	var payload []byte
+	hasData, firstLine := false, true
+	for scanner.Scan() {
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		if line == "" {
+			if !hasData {
+				continue
+			}
+			if string(payload) == "[DONE]" {
+				return true, nil
+			}
+			if err := handler(payload); err != nil {
+				if err == errSSETerminal {
+					return false, nil
+				}
+				return false, err
+			}
+			// Handlers may retain the supplied bytes.
+			payload, hasData = nil, false
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		if field != "data" {
+			continue
+		}
+		value = strings.TrimPrefix(value, " ")
+		size := len(payload) + len(value)
+		if hasData {
+			size++
+		}
+		if size > maxSSEEventSize {
+			return false, fmt.Errorf("ds4: SSE event exceeds %d bytes", maxSSEEventSize)
+		}
+		if hasData {
+			payload = append(payload, '\n')
+		}
+		payload = append(payload, value...)
+		hasData = true
+	}
+	return false, scanner.Err()
 }
 
 // ChatStreamAccumulator rebuilds the assistant message of a streamed chat
@@ -125,6 +277,9 @@ func parseSSE(r io.Reader, handler func([]byte) error) error {
 //	    acc.Add(chunk)
 //	    return nil
 //	})
+//	if err != nil {
+//	    return err // acc retains partial output; do not execute partial tools.
+//	}
 //	builder.AddMessage(acc.Message())
 type ChatStreamAccumulator struct {
 	content          strings.Builder
@@ -185,7 +340,8 @@ func (a *ChatStreamAccumulator) Message() Message {
 	}
 }
 
-// FinishReason returns the last finish reason seen in the stream.
+// FinishReason returns the last finish reason seen in the stream. It does not
+// prove transport completion: always check the streaming method's returned error.
 func (a *ChatStreamAccumulator) FinishReason() string { return a.finishReason }
 
 // Usage returns the token usage reported by the stream, or nil.

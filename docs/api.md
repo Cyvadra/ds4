@@ -196,6 +196,60 @@ listed as non-thinking only for both V4 models.
 Retries should use bounded exponential backoff with jitter and should not be
 applied blindly to invalid requests or authentication failures.
 
+## Client stream reliability
+
+The Go client's streaming methods retain partial output in caller-owned buffers
+(such as `ChatStreamAccumulator`) and do not automatically regenerate or resume
+an opened response. Check the returned error before accepting an assistant
+message, replaying native provider state, or executing tools. A finish reason in
+an accumulated chunk alone is not proof of successful transport completion.
+
+Completion rules are protocol-specific:
+
+- Chat/FIM accept `[DONE]`, or clean EOF after at least one observed choice and
+  nonempty finish reasons for every observed choice. Usage trailers are delivered.
+- Anthropic requires `message_stop`; the final finish/usage/native-content chunk
+  is emitted only then.
+- Responses requires `response.completed` or `response.incomplete`; incomplete
+  is a terminal model outcome, not a transport interruption.
+
+Missing terminal evidence returns `*StreamInterruptedError` wrapping
+`io.ErrUnexpectedEOF`. Transport read failures preserve their underlying cause.
+Use `errors.As` for interruption metadata (protocol, response ID when available,
+and whether a callback returned successfully), and `errors.Is` for causes.
+Partial content stays in the caller's accumulator, not in the error. Callback
+errors are returned unchanged; cancellation, event decoding, and provider API
+errors remain distinguishable from interruption. Never execute incomplete tool
+arguments or treat partial native content as a resumable checkpoint.
+
+`WithRetry(n)` remains opt-in and shares one budget of `n` additional attempts
+across eligible HTTP statuses and narrowly recognized transient failures from
+request establishment. It does not retry successful-response body consumption
+or any opened stream. Context cancellation/deadline, permanent DNS/TLS/config
+failures, ambiguous EOF, and unclassified transport failures are excluded.
+Replaying a POST may duplicate server work or billing; no exactly-once guarantee
+is provided.
+
+SSE parsing follows the event-stream format: events end at a blank line,
+`data:` accepts zero or one space after the colon, multiple `data` fields join
+with newlines, comments and other fields are ignored, and an unterminated event
+at EOF is discarded. Events are limited to 4 MiB.
+
+A Chat/FIM event carrying a non-null top-level `error` object returns
+`*APIError` with `StatusCode` 200 (the real HTTP status) and the provider's
+message, type, param, and code. It is never delivered to the callback or
+retried, and a following `[DONE]` does not turn it into success.
+
+Anthropic tool input must be a JSON object. Streamed `input_json_delta` data is
+authoritative when present; otherwise the `content_block_start` input is used,
+and absent input becomes `{}`. Invalid input, or input deltas for unknown or
+non-tool blocks, fail the stream before final replay content is emitted.
+
+Retry means a new request attempt; resume means reconnecting to the same server
+response (not implemented here); `Continue()` means a new prefix generation,
+not transparent network recovery. See the README streaming example for retaining
+partial results while inspecting interruption errors.
+
 ## Sources
 
 - [Chat Completions API](https://api-docs.deepseek.com/api/create-chat-completion)

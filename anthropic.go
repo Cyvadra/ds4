@@ -371,9 +371,10 @@ type anthropicStreamEvent struct {
 }
 
 type anthropicStreamBlock struct {
-	block     anthropicBlock
-	toolIndex int
-	input     strings.Builder
+	block         anthropicBlock
+	toolIndex     int
+	input         strings.Builder
+	hasInputDelta bool
 }
 
 func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *ChatRequest, handler func(ChatStreamChunk) error) error {
@@ -388,6 +389,10 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 	}
 	defer stream.Close()
 
+	state := streamDelivery{}
+	delivery := &state
+	finished := false
+	stopReason := ""
 	var (
 		id, model  string
 		usage      anthropicUsage
@@ -396,26 +401,30 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 		toolCalls  int
 		created    = time.Now().Unix()
 		emitDeltas = func(delta Delta, finish *string, chunkUsage *Usage, content json.RawMessage) error {
-			return handler(ChatStreamChunk{
-				ID:               id,
-				Object:           "chat.completion.chunk",
-				Created:          created,
-				Model:            model,
-				Choices:          []StreamChoice{{Delta: delta, FinishReason: finish}},
-				Usage:            chunkUsage,
-				anthropicContent: content,
+			return state.call(func() error {
+				return handler(ChatStreamChunk{
+					ID:               id,
+					Object:           "chat.completion.chunk",
+					Created:          created,
+					Model:            model,
+					Choices:          []StreamChoice{{Delta: delta, FinishReason: finish}},
+					Usage:            chunkUsage,
+					anthropicContent: content,
+				})
 			})
 		}
 	)
 
-	return parseSSE(stream, func(data []byte) error {
+	_, err = parseSSE(stream, func(data []byte) error {
 		var event anthropicStreamEvent
 		if err := json.Unmarshal(data, &event); err != nil {
-			return fmt.Errorf("ds4: unmarshal stream event: %w", err)
+			state.parseErr = fmt.Errorf("ds4: unmarshal stream event: %w", err)
+			return state.parseErr
 		}
 		switch event.Type {
 		case "message_start":
 			id, model, usage = event.Message.ID, event.Message.Model, event.Message.Usage
+			state.id = id
 			return emitDeltas(Delta{Role: RoleAssistant}, nil, nil, nil)
 
 		case "content_block_start":
@@ -441,6 +450,10 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 		case "content_block_delta":
 			state := blocks[event.Index]
 			if state == nil {
+				if event.Delta.Type == "input_json_delta" {
+					delivery.parseErr = fmt.Errorf("ds4: input_json_delta for unknown content block %d", event.Index)
+					return delivery.parseErr
+				}
 				return nil
 			}
 			switch event.Delta.Type {
@@ -453,6 +466,13 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 			case "signature_delta":
 				state.block.Signature += event.Delta.Signature
 			case "input_json_delta":
+				if state.block.Type != "tool_use" {
+					delivery.parseErr = fmt.Errorf("ds4: input_json_delta for non-tool content block %d", event.Index)
+					return delivery.parseErr
+				}
+				if event.Delta.PartialJSON != "" {
+					state.hasInputDelta = true
+				}
 				state.input.WriteString(event.Delta.PartialJSON)
 				return emitDeltas(Delta{ToolCalls: []StreamToolCall{{
 					Index:    state.toolIndex,
@@ -464,23 +484,68 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 			if event.Usage != nil {
 				usage.OutputTokens = event.Usage.OutputTokens
 			}
+			stopReason = event.Delta.StopReason
+			return nil
+
+		case "message_stop":
 			content, err := assembleAnthropicContent(blocks, order)
 			if err != nil {
+				state.parseErr = err
 				return err
 			}
-			finish := anthropicFinishReason(event.Delta.StopReason)
+			// Tool calls whose input arrived only in content_block_start
+			// surface it now, so public arguments match the native replay.
+			for _, index := range order {
+				block := blocks[index]
+				if block.block.Type != "tool_use" || block.hasInputDelta {
+					continue
+				}
+				input, _ := anthropicToolInput(block)
+				if err := emitDeltas(Delta{ToolCalls: []StreamToolCall{{
+					Index:    block.toolIndex,
+					Function: FunctionCall{Arguments: string(input)},
+				}}}, nil, nil, nil); err != nil {
+					return err
+				}
+			}
+			finish := anthropicFinishReason(stopReason)
 			var chunkUsage *Usage
 			if b.includeUsage {
 				converted := usage.toUsage()
 				chunkUsage = &converted
 			}
-			return emitDeltas(Delta{}, &finish, chunkUsage, content)
+			if err := emitDeltas(Delta{}, &finish, chunkUsage, content); err != nil {
+				return err
+			}
+			finished = true
+			return errSSETerminal
 
 		case "error":
-			return &APIError{Message: event.Error.Message, Type: event.Error.Type}
+			state.parseErr = &APIError{Message: event.Error.Message, Type: event.Error.Type}
+			return state.parseErr
 		}
 		return nil
 	})
+	return state.result(ctx, ProtocolAnthropic, finished, err)
+}
+
+// anthropicToolInput returns a tool block's input. Streamed input_json_delta
+// data is authoritative when present; otherwise the content_block_start input
+// is used, and absent input means {}. The result must be a JSON object.
+func anthropicToolInput(state *anthropicStreamBlock) (json.RawMessage, error) {
+	var input []byte
+	if state.hasInputDelta {
+		input = bytes.TrimSpace([]byte(state.input.String()))
+	} else {
+		input = bytes.TrimSpace(state.block.Input)
+	}
+	if len(input) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	if input[0] != '{' || !json.Valid(input) {
+		return nil, fmt.Errorf("ds4: tool %q (%s) input is not a valid JSON object", state.block.Name, state.block.ID)
+	}
+	return json.RawMessage(input), nil
 }
 
 func assembleAnthropicContent(blocks map[int]*anthropicStreamBlock, order []int) (json.RawMessage, error) {
@@ -496,9 +561,9 @@ func assembleAnthropicContent(blocks map[int]*anthropicStreamBlock, order []int)
 		case "redacted_thinking":
 			raw = append(raw, map[string]any{"type": "redacted_thinking", "data": block.Data})
 		case "tool_use":
-			input := json.RawMessage(bytes.TrimSpace([]byte(state.input.String())))
-			if len(input) == 0 || !json.Valid(input) {
-				input = json.RawMessage("{}")
+			input, err := anthropicToolInput(state)
+			if err != nil {
+				return nil, err
 			}
 			raw = append(raw, map[string]any{"type": "tool_use", "id": block.ID, "name": block.Name, "input": input})
 		}

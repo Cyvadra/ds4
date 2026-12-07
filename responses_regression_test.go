@@ -69,10 +69,15 @@ func TestResponsesRegressionStreamContinuation(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprintln(w, `data: {"type":"response.created","response":{"id":"r","model":"m"}}`)
+				fmt.Fprintln(w)
 				fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"beforeafter"}`)
+				fmt.Fprintln(w)
 				fmt.Fprintln(w, `data: {"type":"response.reasoning_summary_text.delta","delta":"think"}`)
+				fmt.Fprintln(w)
 				fmt.Fprintln(w, `data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"c1","name":"lookup"}}`)
+				fmt.Fprintln(w)
 				fmt.Fprintln(w, `data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}`)
+				fmt.Fprintln(w)
 				// Complete items deliberately arrive out of index order.
 				for i := len(items) - 1; i >= 0; i-- {
 					raw := items[i]
