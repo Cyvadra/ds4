@@ -69,6 +69,7 @@ resp, err := client.Chat().
 | Chat | `LogProbs(topN)` | disabled | Returns token log probabilities with `topN` from `0` through `20`. |
 | Chat | `Tool(tool)`, `WithTools(tools)`, `ToolChoice(choice)` | no tools | Adds or replaces function tools and optionally selects one. |
 | Chat | `IncludeStreamUsage()` | disabled | Includes token usage in the final streaming chunk. |
+| Chat | `ResumeStream(attempts)` | disabled | Opts a Responses stream into native recovery: enables background mode and storage, then reconnects up to `attempts` times from the last `sequence_number` after a transport interruption. |
 | Chat | `UserID(id)` | empty | Tags a request for cache isolation and safety review; do not use personal information. |
 | Chat | `WithImageURL(url, detail...)` | none | Attaches an HTTP(S) image URL to the final user message and automatically uses the vision model. |
 | Chat | `WithImageBase64(data, mediaType, detail...)` | none | Encodes raw JPEG, PNG, GIF, or WebP bytes as an image attachment and automatically uses the vision model. |
@@ -446,7 +447,20 @@ the stream rather than silently becoming `{}`. If input deltas are present,
 their concatenation is authoritative over the initial tool-block input.
 
 **Retry** starts another request attempt. **Resume** reconnects to the same
-server-side generation (not currently provided). **Continue** starts a new
+server-side generation. It is opt-in for Responses streams with
+`ResumeStream(n)`: the request enables `background` and `store`, and after a
+transport interruption the library reconnects with
+`GET .../responses/{id}?stream=true&starting_after={sequence_number}` up to `n`
+times, keeping the accumulators and skipping any replayed events. A provider
+that ignores background mode (reports `background:false`) or sends no
+`sequence_number` is never reconnected, so the `StreamInterruptedError` is
+returned unchanged; a provider that rejects `store:true` fails the request.
+DeepSeek ignores background mode, and OpenRouter's Responses proxy rejects
+storage, so resumable streaming is currently only usable with providers that
+implement stored background responses. `ResumeAttempts` counts reconnects that
+were made, and `ResumeError` records why the last one could not be opened. Because the
+response is stored, the provider retains the request and output, and an
+abandoned background response keeps generating. **Continue** starts a new
 prefix-completion generation using existing assistant content; it is not network
 resumption and is never invoked automatically on interruption.
 

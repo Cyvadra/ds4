@@ -555,11 +555,16 @@ func (c *Client) doRequest(ctx context.Context, target backend, method, path str
 }
 
 // doStreamRequest is like doRequest but leaves the response body open for
-// SSE reading. The caller must close the returned ReadCloser.
+// SSE reading. The caller must close the returned ReadCloser. A nil body sends
+// no payload, which the resume GET requires.
 func (c *Client) doStreamRequest(ctx context.Context, target backend, method, path string, body any) (io.ReadCloser, error) {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("ds4: marshal request: %w", err)
+	var data []byte
+	if body != nil {
+		var err error
+		data, err = json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("ds4: marshal request: %w", err)
+		}
 	}
 
 	for attempt := 0; ; attempt++ {

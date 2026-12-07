@@ -136,6 +136,7 @@ type ChatBuilder struct {
 	maxTokens       int
 	continueTokens  int
 	continueRequest bool
+	resumeAttempts  int
 	temperature     *float64
 	topP            *float64
 	stop            []string
@@ -399,6 +400,23 @@ func (b *ChatBuilder) Continue(extraTokens int) *ChatBuilder {
 	return b
 }
 
+// ResumeStream opts a Responses-protocol stream into native recovery. The
+// request enables background mode and storage, and a transport interruption
+// inside Stream or StreamWithContext reconnects to the same response from the
+// last received sequence_number, up to attempts times. attempts must be at
+// least 1; 0 leaves resumable streaming disabled.
+//
+// Reconnection only happens when the provider stores the response and reports
+// it as a background response, and after at least one sequence number and the
+// response ID have been received; otherwise the StreamInterruptedError is
+// returned unchanged. Providers that ignore background mode (DeepSeek and most
+// Responses proxies) never expose the capability. Store:true also means the
+// provider keeps the request and response on its servers.
+func (b *ChatBuilder) ResumeStream(attempts int) *ChatBuilder {
+	b.resumeAttempts = attempts
+	return b
+}
+
 // ThinkingMode enables thinking on the currently selected model, so the
 // response carries a chain-of-thought in ReasoningContent alongside the final
 // answer in Content. Thinking is already enabled by default server-side; use
@@ -632,6 +650,9 @@ func validateChatRequest(b *ChatBuilder) error {
 	if b.maxTokens < 0 || b.continueTokens < 0 {
 		return fmt.Errorf("ds4: chat: MaxTokens must not be negative")
 	}
+	if b.resumeAttempts < 0 {
+		return fmt.Errorf("ds4: chat: ResumeStream requires at least one attempt")
+	}
 	if err := validateRange("Temperature", b.temperature, 0, 2); err != nil {
 		return err
 	}
@@ -747,6 +768,9 @@ func (b *ChatBuilder) Do() (*ChatResponse, error) {
 
 // DoWithContext is like Do but honours ctx for cancellation and deadlines.
 func (b *ChatBuilder) DoWithContext(ctx context.Context) (*ChatResponse, error) {
+	if b.resumeAttempts != 0 {
+		return nil, fmt.Errorf("ds4: chat: ResumeStream is only supported by Stream and StreamWithContext")
+	}
 	req, target, err := b.prepare(ctx)
 	if err != nil {
 		return nil, err
@@ -821,6 +845,9 @@ func (b *ChatBuilder) StreamWithContext(ctx context.Context, handler func(ChatSt
 	req, target, err := b.prepare(ctx)
 	if err != nil {
 		return err
+	}
+	if b.resumeAttempts != 0 && target.protocol != ProtocolResponses {
+		return fmt.Errorf("ds4: chat: ResumeStream requires the responses protocol")
 	}
 	switch target.protocol {
 	case ProtocolAnthropic:

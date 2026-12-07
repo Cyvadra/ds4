@@ -200,9 +200,10 @@ applied blindly to invalid requests or authentication failures.
 
 The Go client's streaming methods retain partial output in caller-owned buffers
 (such as `ChatStreamAccumulator`) and do not automatically regenerate or resume
-an opened response. Check the returned error before accepting an assistant
-message, replaying native provider state, or executing tools. A finish reason in
-an accumulated chunk alone is not proof of successful transport completion.
+an opened response, except when a Responses stream opts into `ResumeStream`.
+Check the returned error before accepting an assistant message, replaying native
+provider state, or executing tools. A finish reason in an accumulated chunk
+alone is not proof of successful transport completion.
 
 Completion rules are protocol-specific:
 
@@ -245,10 +246,36 @@ authoritative when present; otherwise the `content_block_start` input is used,
 and absent input becomes `{}`. Invalid input, or input deltas for unknown or
 non-tool blocks, fail the stream before final replay content is emitted.
 
+### Resumable Responses streaming
+
+`ChatBuilder.ResumeStream(n)` opts one Responses stream into native recovery.
+The library sends `background: true` and `store: true`, records the response ID
+from `response.created`, and advances a cursor with every event's
+`sequence_number`. When the transport fails after the cursor exists and the
+provider reports the response as a background response, it reconnects with
+`GET <responses path>/{id}?stream=true&starting_after=<sequence_number>` up to
+`n` times. Accumulated output and tool-call indices survive the reconnect, and
+events at or below the cursor are skipped, so a provider that ignores
+`starting_after` cannot duplicate output.
+
+A provider that reports `background: false`, omits `sequence_number`, or never
+provides a response ID makes resumption impossible; the original
+`*StreamInterruptedError` is returned unchanged. A provider that rejects
+`store: true` fails the request instead. DeepSeek ignores background mode, and
+OpenRouter's Responses proxy rejects storage, so the capability is only usable
+with providers that implement stored background responses. `ResumeAttempts`
+reports how many reconnects were made, and `ResumeError` carries the last
+reconnect failure.
+Reconnection applies only to the Responses protocol; Chat Completions and
+Anthropic streams reject the option, as do `Do` and `DoWithContext`. Because
+`store: true` is set, the provider retains the request and output, and an
+abandoned background response keeps generating until it completes or expires;
+the library sends no cancel request.
+
 Retry means a new request attempt; resume means reconnecting to the same server
-response (not implemented here); `Continue()` means a new prefix generation,
-not transparent network recovery. See the README streaming example for retaining
-partial results while inspecting interruption errors.
+response (opt in on Responses with `ResumeStream`); `Continue()` means a new
+prefix generation, not transparent network recovery. See the README streaming
+example for retaining partial results while inspecting interruption errors.
 
 ## Sources
 

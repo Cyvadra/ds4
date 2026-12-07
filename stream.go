@@ -98,14 +98,22 @@ type FIMStreamChoice struct {
 
 // StreamInterruptedError reports a transport interruption after a streaming
 // response was opened. Partial output remains owned by the caller. It is not a
-// resumable checkpoint, and the library never automatically restarts this stream.
+// resumable checkpoint, and the library only reconnects when the request opted
+// into resumable streaming on the Responses protocol.
 type StreamInterruptedError struct {
 	Protocol   Protocol
 	ResponseID string
 	// ChunksDelivered is true if at least one callback returned successfully.
 	// A failing callback may also have performed side effects.
 	ChunksDelivered bool
-	Err             error
+	// ResumeAttempts counts reconnects to the same server response that were
+	// attempted before the stream was abandoned. It is zero when resumable
+	// streaming was not requested, or the provider made it impossible.
+	ResumeAttempts int
+	// ResumeError is the diagnostic error from the last reconnect attempt,
+	// when opening it failed. It is not part of the unwrap chain.
+	ResumeError error
+	Err         error
 }
 
 func (e *StreamInterruptedError) Error() string {

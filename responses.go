@@ -3,8 +3,13 @@ package ds4
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +23,7 @@ type responsesRequest struct {
 	MaxOutputTokens int             `json:"max_output_tokens,omitempty"`
 	Stream          bool            `json:"stream,omitempty"`
 	Store           bool            `json:"store"`
+	Background      bool            `json:"background,omitempty"`
 	Reasoning       *responsesRea   `json:"reasoning,omitempty"`
 	Text            *responsesText  `json:"text,omitempty"`
 	Tools           []responsesTool `json:"tools,omitempty"`
@@ -113,9 +119,13 @@ type responsesItem struct {
 }
 
 type responsesResponse struct {
-	ID                string          `json:"id"`
-	Model             string          `json:"model"`
-	Status            string          `json:"status"`
+	ID     string `json:"id"`
+	Model  string `json:"model"`
+	Status string `json:"status"`
+	// Background reports whether the response outlives the connection. It is
+	// a pointer so a provider that omits the field is distinguishable from one
+	// that explicitly disables background mode.
+	Background        *bool           `json:"background"`
 	Output            []responsesItem `json:"output"`
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
@@ -385,26 +395,35 @@ func (b *ChatBuilder) doResponses(ctx context.Context, target backend, req *Chat
 
 // responsesStreamEvent covers the Responses streaming event payloads ds4 reads.
 type responsesStreamEvent struct {
-	Type        string            `json:"type"`
-	OutputIndex int               `json:"output_index"`
-	Delta       string            `json:"delta"`
-	Item        responsesItem     `json:"item"`
-	Response    responsesResponse `json:"response"`
-	Message     string            `json:"message"`
-	Code        string            `json:"code"`
+	Type string `json:"type"`
+	// SequenceNumber orders events within one response. It is the cursor used
+	// to resume a background stream with starting_after.
+	SequenceNumber int64             `json:"sequence_number"`
+	OutputIndex    int               `json:"output_index"`
+	Delta          string            `json:"delta"`
+	Item           responsesItem     `json:"item"`
+	Response       responsesResponse `json:"response"`
+	Message        string            `json:"message"`
+	Code           string            `json:"code"`
 }
 
+// streamResponses consumes a Responses SSE stream. When the request opted into
+// resumable streaming, a transport interruption reconnects to the same
+// background response from the last received sequence_number, up to the
+// configured attempt limit.
 func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *ChatRequest, handler func(ChatStreamChunk) error) error {
 	body, err := toResponsesRequest(req)
 	if err != nil {
 		return err
 	}
 	body.Stream = true
-	stream, err := b.client.doStreamRequest(ctx, target, "POST", target.path, body)
-	if err != nil {
-		return err
+	resumeAttempts := b.resumeAttempts
+	if resumeAttempts > 0 {
+		// Only a stored background response stays addressable after the
+		// connection is lost, which is what makes starting_after possible.
+		body.Background = true
+		body.Store = true
 	}
-	defer stream.Close()
 
 	state := streamDelivery{ctx: ctx}
 	var (
@@ -414,108 +433,182 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 		doneItems = map[int]responsesItem{}
 		varOutput []json.RawMessage
 		finished  bool
-		emit      = func(delta Delta, finish *string, usage *Usage) error {
-			return state.call(func() error {
-				return handler(ChatStreamChunk{
-					ID:              id,
-					Object:          "chat.completion.chunk",
-					Created:         created,
-					Model:           model,
-					Choices:         []StreamChoice{{Delta: delta, FinishReason: finish}},
-					Usage:           usage,
-					responsesOutput: varOutput,
-				})
-			})
-		}
+		lastSeq   int64
+		canResume = resumeAttempts > 0
 	)
+	emit := func(delta Delta, finish *string, usage *Usage) error {
+		return state.call(func() error {
+			return handler(ChatStreamChunk{
+				ID:              id,
+				Object:          "chat.completion.chunk",
+				Created:         created,
+				Model:           model,
+				Choices:         []StreamChoice{{Delta: delta, FinishReason: finish}},
+				Usage:           usage,
+				responsesOutput: varOutput,
+			})
+		})
+	}
 
-	_, err = parseSSE(stream, func(data []byte) error {
-		var event responsesStreamEvent
-		if err := json.Unmarshal(data, &event); err != nil {
-			state.parseErr = fmt.Errorf("ds4: unmarshal stream event: %w", err)
-			return state.parseErr
-		}
-		switch event.Type {
-		case "response.created":
-			id, model = event.Response.ID, event.Response.Model
-			state.id = id
-			return emit(Delta{Role: RoleAssistant}, nil, nil)
-
-		case "response.output_item.added":
-			if event.Item.Type != "function_call" {
-				return nil
-			}
-			index := len(toolIdx)
-			toolIdx[event.OutputIndex] = index
-			callID := event.Item.CallID
-			if callID == "" {
-				callID = event.Item.ID
-			}
-			return emit(Delta{ToolCalls: []StreamToolCall{{
-				Index: index, ID: callID, Type: "function",
-				Function: FunctionCall{Name: event.Item.Name},
-			}}}, nil, nil)
-
-		case "response.output_text.delta":
-			return emit(Delta{Content: event.Delta}, nil, nil)
-
-		case "response.refusal.delta":
-			return emit(Delta{Content: event.Delta}, nil, nil)
-
-		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-			return emit(Delta{ReasoningContent: event.Delta}, nil, nil)
-
-		case "response.function_call_arguments.delta":
-			index, ok := toolIdx[event.OutputIndex]
-			if !ok {
-				return nil
-			}
-			return emit(Delta{ToolCalls: []StreamToolCall{{
-				Index: index, Function: FunctionCall{Arguments: event.Delta},
-			}}}, nil, nil)
-
-		case "response.output_item.done":
-			doneItems[event.OutputIndex] = event.Item
-			return nil
-
-		case "response.completed", "response.incomplete":
-			finished = true
-			output := event.Response.Output
-			if len(output) == 0 && len(doneItems) > 0 {
-				indices := make([]int, 0, len(doneItems))
-				for index := range doneItems {
-					indices = append(indices, index)
-				}
-				sort.Ints(indices)
-				for _, index := range indices {
-					output = append(output, doneItems[index])
-				}
-			}
-			varOutput = responsesRawOutput(output)
-			finish := responsesFinishReason(&event.Response, len(toolIdx))
-			var usage *Usage
-			if b.includeUsage {
-				converted := event.Response.Usage.toUsage()
-				usage = &converted
-			}
-			if err := emit(Delta{}, &finish, usage); err != nil {
-				return err
-			}
-			return errSSETerminal
-
-		case "response.failed":
-			if e := event.Response.Error; e != nil {
-				state.parseErr = &APIError{Message: e.Message, Type: e.Code}
+	// consume reads one connection. Accumulators live outside so a resumed
+	// stream continues where the interrupted one stopped.
+	consume := func(stream io.ReadCloser) error {
+		defer stream.Close()
+		_, readErr := parseSSE(stream, func(data []byte) error {
+			var event responsesStreamEvent
+			if err := json.Unmarshal(data, &event); err != nil {
+				state.parseErr = fmt.Errorf("ds4: unmarshal stream event: %w", err)
 				return state.parseErr
 			}
-			state.parseErr = &APIError{Message: "response failed"}
-			return state.parseErr
+			if event.SequenceNumber > 0 {
+				// starting_after normally prevents replays, but the cursor also
+				// protects callers from a provider that ignores it.
+				if event.SequenceNumber <= lastSeq {
+					return nil
+				}
+				lastSeq = event.SequenceNumber
+			}
+			switch event.Type {
+			case "response.created":
+				id, model = event.Response.ID, event.Response.Model
+				state.id = id
+				if event.Response.Background != nil {
+					canResume = *event.Response.Background
+				}
+				return emit(Delta{Role: RoleAssistant}, nil, nil)
 
-		case "error":
-			state.parseErr = &APIError{Message: event.Message, Type: event.Code}
-			return state.parseErr
+			case "response.output_item.added":
+				if event.Item.Type != "function_call" {
+					return nil
+				}
+				index := len(toolIdx)
+				toolIdx[event.OutputIndex] = index
+				callID := event.Item.CallID
+				if callID == "" {
+					callID = event.Item.ID
+				}
+				return emit(Delta{ToolCalls: []StreamToolCall{{
+					Index: index, ID: callID, Type: "function",
+					Function: FunctionCall{Name: event.Item.Name},
+				}}}, nil, nil)
+
+			case "response.output_text.delta":
+				return emit(Delta{Content: event.Delta}, nil, nil)
+
+			case "response.refusal.delta":
+				return emit(Delta{Content: event.Delta}, nil, nil)
+
+			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+				return emit(Delta{ReasoningContent: event.Delta}, nil, nil)
+
+			case "response.function_call_arguments.delta":
+				index, ok := toolIdx[event.OutputIndex]
+				if !ok {
+					return nil
+				}
+				return emit(Delta{ToolCalls: []StreamToolCall{{
+					Index: index, Function: FunctionCall{Arguments: event.Delta},
+				}}}, nil, nil)
+
+			case "response.output_item.done":
+				doneItems[event.OutputIndex] = event.Item
+				return nil
+
+			case "response.completed", "response.incomplete":
+				finished = true
+				output := event.Response.Output
+				if len(output) == 0 && len(doneItems) > 0 {
+					indices := make([]int, 0, len(doneItems))
+					for index := range doneItems {
+						indices = append(indices, index)
+					}
+					sort.Ints(indices)
+					for _, index := range indices {
+						output = append(output, doneItems[index])
+					}
+				}
+				varOutput = responsesRawOutput(output)
+				finish := responsesFinishReason(&event.Response, len(toolIdx))
+				var usage *Usage
+				if b.includeUsage {
+					converted := event.Response.Usage.toUsage()
+					usage = &converted
+				}
+				if err := emit(Delta{}, &finish, usage); err != nil {
+					return err
+				}
+				return errSSETerminal
+
+			case "response.failed":
+				if e := event.Response.Error; e != nil {
+					state.parseErr = &APIError{Message: e.Message, Type: e.Code}
+					return state.parseErr
+				}
+				state.parseErr = &APIError{Message: "response failed"}
+				return state.parseErr
+
+			case "error":
+				state.parseErr = &APIError{Message: event.Message, Type: event.Code}
+				return state.parseErr
+			}
+			return nil
+		})
+		return state.result(ctx, ProtocolResponses, finished, readErr)
+	}
+
+	stream, err := b.client.doStreamRequest(ctx, target, http.MethodPost, target.path, body)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		err = consume(stream)
+		var interrupted *StreamInterruptedError
+		if err == nil || resumeAttempts <= 0 || !errors.As(err, &interrupted) {
+			return err
 		}
-		return nil
-	})
-	return state.result(ctx, ProtocolResponses, finished, err)
+		if !canResume || id == "" || lastSeq == 0 {
+			// Nothing to reconnect to: the provider did not store the
+			// response, or it never gave us a cursor.
+			return err
+		}
+		if attempt >= resumeAttempts {
+			return withResumeAttempts(interrupted, attempt)
+		}
+		if attempt > 0 {
+			if err := waitBackoff(ctx, attempt-1, 0); err != nil {
+				return err
+			}
+		}
+		stream, err = b.resumeResponses(ctx, target, id, lastSeq)
+		if err != nil {
+			return withResumeFailure(interrupted, attempt+1, err)
+		}
+	}
+}
+
+// resumeResponses re-opens a stored background response after sequence after.
+// The provider replays the events that follow the cursor.
+func (b *ChatBuilder) resumeResponses(ctx context.Context, target backend, id string, after int64) (io.ReadCloser, error) {
+	path := strings.TrimRight(target.path, "/") + "/" + url.PathEscape(id) +
+		"?stream=true&starting_after=" + strconv.FormatInt(after, 10)
+	return b.client.doStreamRequest(ctx, target, http.MethodGet, path, nil)
+}
+
+// withResumeAttempts reports how many reconnects were tried before giving up.
+func withResumeAttempts(interrupted *StreamInterruptedError, attempts int) error {
+	if attempts == 0 {
+		return interrupted
+	}
+	decorated := *interrupted
+	decorated.ResumeAttempts = attempts
+	return &decorated
+}
+
+// withResumeFailure keeps the interruption contract while recording why the
+// last reconnect attempt could not be opened.
+func withResumeFailure(interrupted *StreamInterruptedError, attempts int, resumeErr error) error {
+	decorated := *interrupted
+	decorated.ResumeAttempts = attempts
+	decorated.ResumeError = resumeErr
+	return &decorated
 }
