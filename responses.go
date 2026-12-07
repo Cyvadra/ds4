@@ -393,7 +393,7 @@ func (b *ChatBuilder) streamResponses(ctx context.Context, target backend, req *
 	}
 	defer stream.Close()
 
-	state := streamDelivery{}
+	state := streamDelivery{ctx: ctx}
 	var (
 		id, model string
 		created   = time.Now().Unix()

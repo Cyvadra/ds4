@@ -116,6 +116,8 @@ func (e *StreamInterruptedError) Unwrap() error { return e.Err }
 
 // streamDelivery tracks callback origin independently of the error's type.
 type streamDelivery struct {
+	// ctx, when set, stops further callbacks once the caller cancels.
+	ctx         context.Context
 	delivered   bool
 	callbackErr error
 	// parseErr identifies protocol/decoding failures, which are not transport interruptions.
@@ -124,6 +126,9 @@ type streamDelivery struct {
 }
 
 func (s *streamDelivery) call(fn func() error) error {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
 	if err := fn(); err != nil {
 		s.callbackErr = err
 		return err

@@ -297,7 +297,7 @@ func streamFIM(body io.ReadCloser, handler func(FIMStreamChunk) error) error {
 
 func streamFIMWithContext(ctx context.Context, body io.ReadCloser, handler func(FIMStreamChunk) error) error {
 	defer body.Close()
-	state := streamDelivery{}
+	state := streamDelivery{ctx: ctx}
 	choices := choiceCompletion{}
 	done, err := parseSSE(body, func(data []byte) error {
 		if apiErr, ok := streamErrorEnvelope(data); ok {

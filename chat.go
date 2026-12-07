@@ -840,7 +840,7 @@ func (b *ChatBuilder) StreamWithContext(ctx context.Context, handler func(ChatSt
 	defer body.Close()
 
 	var splitters []*reasoningSplitter
-	state := streamDelivery{}
+	state := streamDelivery{ctx: ctx}
 	choices := choiceCompletion{}
 	emit := func(chunk ChatStreamChunk) error {
 		return state.call(func() error { return handler(chunk) })

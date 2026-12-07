@@ -389,7 +389,7 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 	}
 	defer stream.Close()
 
-	state := streamDelivery{}
+	state := streamDelivery{ctx: ctx}
 	delivery := &state
 	finished := false
 	stopReason := ""
@@ -484,7 +484,10 @@ func (b *ChatBuilder) streamAnthropic(ctx context.Context, target backend, req *
 			if event.Usage != nil {
 				usage.OutputTokens = event.Usage.OutputTokens
 			}
-			stopReason = event.Delta.StopReason
+			// A later delta without a stop reason must not erase an earlier one.
+			if event.Delta.StopReason != "" {
+				stopReason = event.Delta.StopReason
+			}
 			return nil
 
 		case "message_stop":
